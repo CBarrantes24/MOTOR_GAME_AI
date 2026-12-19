@@ -105,7 +105,7 @@ impl App {
         surface.configure(&device, &config);
 
         let mut renderer = Renderer::new(device, queue, config.format);
-        let mundo = self.escena.construir();
+        let (mundo, inicio) = self.escena.construir_con_inicio();
         let t = Instant::now();
         renderer.sync_all(&mundo);
         println!(
@@ -125,7 +125,7 @@ impl App {
         let pos = Vec3::new(-6.0, 22.0, -6.0);
         let d = centro - pos;
         let mut camara = Camera::new(pos, d.x.atan2(d.z), -0.35);
-        let (personaje, caminando) = match self.escena.inicio() {
+        let (personaje, caminando) = match inicio {
             Some(p) => {
                 camara.pitch = 0.0;
                 camara.yaw = 0.0;

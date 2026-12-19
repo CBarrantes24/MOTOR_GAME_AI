@@ -1,0 +1,15 @@
+[package]
+name = "motor_mapa"
+description = "Mapas de lugares reales: descarga OpenStreetMap y elevación, y los convierte en mundo de vóxeles."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+motor_voxel.workspace = true
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+png.workspace = true
+ureq.workspace = true

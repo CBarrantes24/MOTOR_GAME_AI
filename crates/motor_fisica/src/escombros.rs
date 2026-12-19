@@ -338,7 +338,7 @@ mod tests {
             puestos as f32 >= n as f32 * 0.7,
             "conserva la mayoría de vóxeles: {puestos} de {n}"
         );
-        assert!(w.solid_count() <= total - 1);
+        assert!(w.solid_count() < total);
         // Ya no flota: no queda nada en la altura de la losa original.
         for x in 7..=13 {
             assert_eq!(w.get(IVec3::new(x, 21, 10)), Material::Aire);

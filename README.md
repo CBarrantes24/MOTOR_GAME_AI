@@ -3,13 +3,14 @@
 Motor de juegos en Rust pensado para que los LLMs creen juegos describiendo el mundo con datos.
 Primer objetivo: un mundo abierto 3D de vóxeles pequeños (25 cm) donde casi todo se puede destruir y se puede entrar a cualquier lugar.
 
-## Estado: fase 2 (ciudad generada, personaje y física de escombros)
+## Estado: fase 3 (mapas reales de OpenStreetMap)
 
 | Crate | Qué hace |
 | --- | --- |
 | `motor_voxel` | Mundo por chunks de 32³, materiales con dureza y densidad, explosiones, integridad estructural (lo que queda sin apoyo cae como escombro) y mallado de caras visibles |
 | `motor_escena` | Formato de escena en JSON con JSON Schema: suelo, cajas, edificios, barrios en ladera y ciudades completas generadas por semilla (valle, río canalizado, centro con torres, barrios en terrazas, cerros verdes) |
 | `motor_fisica` | Personaje contra vóxeles (caminar, correr, saltar, escalones, puertas) y escombros como cuerpos rígidos con Rapier que vuelven a ser vóxeles al detenerse |
+| `motor_mapa` | Importa lugares reales: calles, edificios (con pisos según OSM), ríos y zonas verdes de OpenStreetMap sobre el relieve real (teselas de elevación abiertas en AWS) |
 | `motor_cli` | Binario `motor`: CLI headless con salida en JSON y capturas PNG |
 | `motor_render` | Renderer wgpu (Vulkan, Metal, DX12): mallas de chunk en GPU, sol, luz de cielo, niebla y capturas sin ventana |
 | `motor_visor` | Binario `motor-visor`: ventana a pie o volando, armas, escombros con física; `--demo` ejecuta las acciones de la escena solo |
@@ -33,6 +34,23 @@ cargo build --release
 ./target/release/motor-visor ejemplos/demolicion.json --demo
 cargo test
 ```
+
+### Mapas reales (OpenStreetMap)
+
+```sh
+# Baja la zona (por defecto Comuna 13, Medellín, unos 600 m x 450 m) y escribe mapas/comuna13/escena.json
+./target/release/motor mapa descargar mapas/comuna13
+# Otra zona: --zona sur,oeste,norte,este (grados; máximo 2,5 km por lado)
+./target/release/motor mapa descargar mapas/centro --zona 6.2440,-75.5760,6.2520,-75.5660 --nombre "Centro"
+./target/release/motor-visor mapas/comuna13/escena.json
+```
+
+Ejecuta los comandos desde la raíz del repositorio: la escena guarda la ruta de la carpeta tal como la escribiste.
+En la escena, el elemento `{"tipo": "mapa_real", "carpeta": "...", "escala_horizontal": 1, "escala_vertical": 1}` permite achicar el mapa o exagerar el relieve.
+Si OpenStreetMap no responde, `--sin-osm` baja solo el relieve; el servidor se cambia con la variable `MOTOR_OVERPASS`.
+Se usa OpenStreetMap y no Google Maps porque los términos de Google prohíben extraer sus datos.
+
+Atribución obligatoria al publicar algo hecho con estos datos: «© colaboradores de OpenStreetMap» (licencia ODbL, https://www.openstreetmap.org/copyright). Relieve: Mapzen Terrain Tiles (AWS Open Data).
 
 ## Controles del visor
 

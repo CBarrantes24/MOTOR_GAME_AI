@@ -9,9 +9,13 @@
 //!                                 Construye el mundo, aplica las acciones y
 //!                                 devuelve un informe en JSON
 //!   motor captura <escena.json> <salida.png> [--camara x,y,z,yaw,pitch]
-//!                 [--ancho 1280] [--alto 720] [--con-acciones]
+//!                 [--ancho 1280] [--alto 720] [--con-acciones] [--niebla 220]
 //!                                 Dibuja la escena sin ventana y guarda un PNG
 //!                                 (posición en metros, ángulos en grados)
+//!   motor mapa descargar <carpeta> [--zona sur,oeste,norte,este] [--nombre N] [--sin-osm]
+//!                                 Baja una zona real (OpenStreetMap + relieve)
+//!                                 y escribe <carpeta>/escena.json lista para
+//!                                 usar. Sin --zona: Comuna 13, Medellín.
 
 use motor_escena::Escena;
 use motor_voxel::{World, mesh};
@@ -34,6 +38,9 @@ fn main() -> ExitCode {
             leer(args.get(1)).and_then(|e| imprimir(&simular(&e, malla)))
         }
         Some("captura") => captura(&args),
+        Some("mapa") if args.get(1).map(String::as_str) == Some("descargar") => {
+            mapa_descargar(&args[1..])
+        }
         _ => Err(AYUDA.to_string()),
     };
     match res {
@@ -45,7 +52,67 @@ fn main() -> ExitCode {
     }
 }
 
-const AYUDA: &str = "uso: motor <esquema | ejemplo [ciudad] | validar <escena.json> | simular <escena.json> [--sin-malla] | captura <escena.json> <salida.png> [--camara x,y,z,yaw,pitch] [--ancho N] [--alto N] [--con-acciones]>";
+const AYUDA: &str = "uso: motor <esquema | ejemplo [ciudad] | validar <escena.json> | simular <escena.json> [--sin-malla] | captura <escena.json> <salida.png> [--camara x,y,z,yaw,pitch] [--ancho N] [--alto N] [--con-acciones] [--niebla M] | mapa descargar <carpeta> [--zona sur,oeste,norte,este] [--nombre N] [--sin-osm]>";
+
+fn mapa_descargar(args: &[String]) -> Result<(), String> {
+    let carpeta = args
+        .get(1)
+        .filter(|a| !a.starts_with("--"))
+        .ok_or("falta la carpeta de destino, por ejemplo: motor mapa descargar mapas/comuna13")?;
+    let zona = match opcion(args, "--zona") {
+        Some(txt) => {
+            let v: Vec<f64> = txt
+                .split(',')
+                .map(|x| x.trim().parse::<f64>())
+                .collect::<Result<_, _>>()
+                .map_err(|_| "--zona espera sur,oeste,norte,este en grados, por ejemplo 6.2537,-75.6136,6.2577,-75.6082")?;
+            if v.len() != 4 {
+                return Err("--zona espera 4 números: sur,oeste,norte,este".into());
+            }
+            motor_mapa::Zona {
+                sur: v[0],
+                oeste: v[1],
+                norte: v[2],
+                este: v[3],
+            }
+        }
+        None => motor_mapa::COMUNA_13,
+    };
+    let t = Instant::now();
+    let dir = std::path::Path::new(carpeta);
+    let resumen = motor_mapa::descargar(dir, zona, !args.iter().any(|a| a == "--sin-osm"))?;
+    let mapa = motor_mapa::MapaReal {
+        carpeta: carpeta.clone(),
+        escala_horizontal: 1.0,
+        escala_vertical: 1.0,
+    };
+    let (ancho, fondo) = mapa.tamano()?;
+    let nombre = opcion(args, "--nombre").unwrap_or(if args.iter().any(|a| a == "--zona") {
+        "Mapa real"
+    } else {
+        "Comuna 13, Medellín"
+    });
+    let escena = serde_json::json!({
+        "nombre": nombre,
+        "suelo": { "ancho": ancho, "fondo": fondo, "capas_tierra": 0 },
+        "elementos": [ { "tipo": "mapa_real", "carpeta": carpeta } ],
+        "acciones": []
+    });
+    let ruta = dir.join("escena.json");
+    std::fs::write(
+        &ruta,
+        serde_json::to_string_pretty(&escena).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    imprimir(&serde_json::json!({
+        "ok": true,
+        "escena": ruta,
+        "resumen": resumen,
+        "tamano_voxeles": [ancho, fondo],
+        "tiempo_ms": ms(t),
+        "atribucion": "Datos © colaboradores de OpenStreetMap (ODbL); relieve: Mapzen Terrain Tiles (AWS Open Data)",
+    }))
+}
 
 fn opcion<'a>(args: &'a [String], nombre: &str) -> Option<&'a str> {
     args.iter()
@@ -114,7 +181,18 @@ fn captura(args: &[String]) -> Result<(), String> {
             }
         }
     }
-    let cap = motor_render::capture(&mundo, &camara, ancho, alto)?;
+    let mut atm = motor_render::Atmosphere::default();
+    if let Some(n) = opcion(args, "--niebla") {
+        let fin: f32 = n.parse().map_err(
+            |_| "--niebla espera la distancia (m) donde la niebla tapa todo, por ejemplo 1500",
+        )?;
+        if !(10.0..=1900.0).contains(&fin) {
+            return Err("--niebla debe estar entre 10 y 1900 metros".into());
+        }
+        atm.fog_end = fin;
+        atm.fog_start = fin * 0.2;
+    }
+    let cap = motor_render::capture_with(&mundo, &camara, ancho, alto, atm)?;
     cap.save_png(std::path::Path::new(salida))?;
     imprimir(&serde_json::json!({
         "ok": true,

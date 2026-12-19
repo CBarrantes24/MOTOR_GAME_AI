@@ -470,9 +470,22 @@ pub fn capture(
     width: u32,
     height: u32,
 ) -> Result<CaptureResult, String> {
+    capture_with(world, camera, width, height, Atmosphere::default())
+}
+
+/// Igual que [`capture`], con una atmósfera propia (por ejemplo, niebla más
+/// lejana para vistas aéreas).
+pub fn capture_with(
+    world: &World,
+    camera: &Camera,
+    width: u32,
+    height: u32,
+    atmosphere: Atmosphere,
+) -> Result<CaptureResult, String> {
     let (adapter, device, queue) = headless_device()?;
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let mut renderer = Renderer::new(device.clone(), queue.clone(), format);
+    renderer.atmosphere = atmosphere;
     renderer.sync_all(world);
     let target = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("captura"),

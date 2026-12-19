@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/motor_voxel", "crates/motor_escena", "crates/motor_cli", "crates/motor_render", "crates/motor_visor", "crates/motor_fisica"]
+members = ["crates/motor_voxel", "crates/motor_escena", "crates/motor_cli", "crates/motor_render", "crates/motor_visor", "crates/motor_fisica", "crates/motor_mapa"]
 
 [workspace.package]
 version = "0.1.0"
@@ -17,6 +17,7 @@ motor_voxel = { path = "crates/motor_voxel" }
 motor_escena = { path = "crates/motor_escena" }
 motor_render = { path = "crates/motor_render" }
 motor_fisica = { path = "crates/motor_fisica" }
+motor_mapa = { path = "crates/motor_mapa" }
 wgpu = "31"
 winit = "0.30"
 pollster = "1"
@@ -24,6 +25,7 @@ bytemuck = { version = "1", features = ["derive"] }
 png = "0.18"
 rayon = "1"
 rapier3d = "0.36"
+ureq = { version = "3", features = ["platform-verifier"] }
 
 [profile.dev]
 opt-level = 1

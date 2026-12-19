@@ -64,6 +64,9 @@ pub enum Elemento {
     /// Ciudad completa en un valle: río, centro con torres, barrios en las
     /// laderas y cerros verdes. Ocupa desde (0, 0, 0) hasta (ancho, -, fondo).
     Ciudad(ciudad::Ciudad),
+    /// Lugar real (OpenStreetMap + relieve) descargado con
+    /// `motor mapa descargar <carpeta>`.
+    MapaReal(motor_mapa::MapaReal),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -234,6 +237,11 @@ impl Escena {
                         ));
                     }
                 }
+                Elemento::MapaReal(m) => {
+                    if let Err(err) = m.validar() {
+                        e.push(format!("elementos[{i}] (mapa_real): {err}"));
+                    }
+                }
                 Elemento::Caja { min, max, .. } => {
                     let size = (IVec3::from_array(*max) - IVec3::from_array(*min)).abs();
                     if size.max_element() as u32 > MAX_LADO {
@@ -266,7 +274,14 @@ impl Escena {
 
     /// Construye el mundo de vóxeles (sin aplicar acciones).
     pub fn construir(&self) -> World {
+        self.construir_con_inicio().0
+    }
+
+    /// Construye el mundo y devuelve también el punto de inicio del jugador
+    /// (vóxeles), si la escena tiene una ciudad o un mapa real.
+    pub fn construir_con_inicio(&self) -> (World, Option<[f32; 3]>) {
         let mut w = World::new();
+        let mut inicio = self.inicio();
         let (ax, fz) = (self.suelo.ancho as i32 - 1, self.suelo.fondo as i32 - 1);
         w.fill_box(IVec3::ZERO, IVec3::new(ax, 0, fz), Material::RocaBase);
         if self.suelo.capas_tierra > 0 {
@@ -284,9 +299,15 @@ impl Escena {
                 Elemento::Edificio(b) => construir_edificio(&mut w, b),
                 Elemento::Barrio(b) => construir_barrio(&mut w, b),
                 Elemento::Ciudad(c) => c.construir(&mut w),
+                Elemento::MapaReal(m) => match m.construir(&mut w) {
+                    Ok((_, p)) => inicio = inicio.or(Some(p)),
+                    // `validar` ya revisa los archivos; esto solo ocurre si
+                    // están dañados.
+                    Err(err) => eprintln!("mapa_real: {err}"),
+                },
             }
         }
-        w
+        (w, inicio)
     }
 }
 

@@ -11,3 +11,4 @@ glam.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 schemars.workspace = true
+motor_mapa.workspace = true
