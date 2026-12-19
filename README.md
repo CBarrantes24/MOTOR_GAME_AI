@@ -46,6 +46,28 @@ cargo test
 
 Comuna 13 (600 × 450 m, 12,5 cm): 354 MB de vóxeles, se construye en unos 3 s en 4 núcleos y dibuja unos 0,6 M de triángulos por cuadro.
 
+### Tamaño del vóxel configurable
+
+El tamaño se elige al compilar con la variable `MOTOR_VOXEL_CM` (25, 12.5 o 6.25; por defecto 12,5). Las escenas están en metros, así que la misma escena sirve para cualquier tamaño.
+
+```sh
+MOTOR_VOXEL_CM=6.25 cargo run --release --bin motor-visor -- ejemplos/ciudad.json
+# para tener los dos tamaños compilados a la vez, usar otra carpeta de compilación:
+MOTOR_VOXEL_CM=6.25 CARGO_TARGET_DIR=target/v6 cargo run --release --bin motor -- rendimiento mapas/comuna13/escena.json
+```
+
+A 6,25 cm cada metro cúbico tiene 8 veces más vóxeles que a 12,5 cm: Comuna 13 ocupa unos 1,7 GB de vóxeles (frente a 354 MB) y tarda unos 15 s en construirse. La distancia del LOD y el número de niveles se ajustan solos al tamaño elegido.
+
+### Física estructural (`motor_voxel::estructura`)
+
+Las explosiones pasan por `Estructuras::explotar` y luego `Estructuras::paso(mundo, dt)` avanza el daño cada cuadro:
+
+- El mundo se divide en tramos de 3 × 3 m. Para cada tramo y cada altura se mide la **capacidad** (vóxeles que sostienen, según la resistencia del material) y la **carga** (masa de lo que hay encima), y se compara con la que tenía antes del daño, con un factor de seguridad.
+- Si un muro o columna queda **exigido** (más de ~70 % de lo que aguanta) se **agrieta**: va perdiendo vóxeles poco a poco durante unos segundos y puede estabilizarse o empeorar.
+- Si queda **sobrecargado**, ese nivel se **desmorona**: la franja se vuelve polvo, lo que se queda sin apoyo cae partido en fragmentos de ~1,5 m, y su carga pasa a los tramos vecinos, que se vuelven a evaluar (derrumbe progresivo).
+- Las losas y vigas pueden **volar** (quedar en voladizo) según el material (concreto 6 m, metal 10 m, madera 3 m, ladrillo 1,5 m), y mucho menos si tienen pisos encima.
+- `motor simular` informa el derrumbe (`derrumbe.colapsos`, polvo, escombros, segundos de juego) y `motor captura --con-acciones` lo incluye. Ejemplo: `ejemplos/columna.json`.
+
 ### Mapas reales (OpenStreetMap)
 
 ```sh

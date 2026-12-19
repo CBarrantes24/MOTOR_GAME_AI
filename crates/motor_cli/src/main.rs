@@ -21,6 +21,7 @@
 //!                                 openstreetmap.org); con --osm solo baja el relieve.
 
 use motor_escena::Escena;
+use motor_voxel::estructura::Estructuras;
 use motor_voxel::{World, mesh};
 use serde::Serialize;
 use std::process::ExitCode;
@@ -90,7 +91,7 @@ fn rendimiento(args: &[String]) -> Result<(), String> {
     let lod: f32 = match opcion(args, "--lod") {
         Some("no") => f32::INFINITY,
         Some(x) => x.parse().map_err(|_| "--lod espera metros o \"no\"")?,
-        None => 64.0,
+        None => 384.0 * motor_voxel::VOXEL_SIZE,
     };
     let r = motor_render::benchmark(
         &mundo,
@@ -271,12 +272,14 @@ fn captura(args: &[String]) -> Result<(), String> {
     let t = Instant::now();
     let mut mundo = escena.construir();
     if args.iter().any(|a| a == "--con-acciones") {
+        let mut est = Estructuras::new();
         for a in &escena.acciones {
-            let r = mundo.explode(a.to_explosion());
+            let r = est.explotar(&mut mundo, a.to_explosion());
             for d in &r.debris {
                 mundo.settle_debris(d);
             }
         }
+        derrumbar(&mut est, &mut mundo);
     }
     let mut atm = motor_render::Atmosphere::default();
     if let Some(n) = opcion(args, "--niebla") {
@@ -327,6 +330,8 @@ struct Informe {
     nombre: String,
     mundo_inicial: Estado,
     acciones: Vec<ResultadoAccion>,
+    /// Lo que pasó después: grietas y derrumbes por falta de apoyo o sobrecarga.
+    derrumbe: Derrumbe,
     mundo_final: Estado,
     malla: Option<Malla>,
     /// Tiempos medidos; varían entre máquinas. El resto del informe es determinista.
@@ -368,6 +373,7 @@ struct Malla {
 struct Tiempos {
     construir: f64,
     acciones: Vec<f64>,
+    derrumbe: f64,
     mallado: Option<f64>,
 }
 
@@ -382,6 +388,44 @@ fn estado(w: &World) -> Estado {
     }
 }
 
+#[derive(Serialize)]
+struct Derrumbe {
+    /// Tramos (zonas de 3 m) que cedieron.
+    colapsos: usize,
+    voxeles_polvo: usize,
+    escombros: usize,
+    voxeles_en_escombros: usize,
+    /// Tiempo de juego simulado hasta que la estructura quedó quieta.
+    segundos: f32,
+}
+
+/// Avanza el modelo estructural hasta que nada más cede (máx. 60 s de juego)
+/// y asienta en el suelo lo que cae.
+fn derrumbar(est: &mut Estructuras, w: &mut World) -> Derrumbe {
+    let dt = 0.1;
+    let mut d = Derrumbe {
+        colapsos: 0,
+        voxeles_polvo: 0,
+        escombros: 0,
+        voxeles_en_escombros: 0,
+        segundos: 0.0,
+    };
+    let antes = est.colapsos;
+    while est.activo() && d.segundos < 60.0 {
+        let r = est.paso(w, dt);
+        d.voxeles_polvo += r.destroyed.len();
+        d.escombros += r.debris.len();
+        for e in &r.debris {
+            d.voxeles_en_escombros += e.voxels.len();
+            w.settle_debris(e);
+        }
+        d.segundos += dt;
+    }
+    d.segundos = (d.segundos * 10.0).round() / 10.0;
+    d.colapsos = est.colapsos - antes;
+    d
+}
+
 fn simular(e: &Escena, con_malla: bool) -> Informe {
     let t = Instant::now();
     let mut w = e.construir();
@@ -390,9 +434,10 @@ fn simular(e: &Escena, con_malla: bool) -> Informe {
 
     let mut acciones = Vec::new();
     let mut t_acciones = Vec::new();
+    let mut est = Estructuras::new();
     for (indice, a) in e.acciones.iter().enumerate() {
         let t = Instant::now();
-        let r = w.explode(a.to_explosion());
+        let r = est.explotar(&mut w, a.to_explosion());
         let caidas: Vec<i32> = r.debris.iter().map(|d| w.settle_debris(d).0).collect();
         t_acciones.push(ms(t));
         acciones.push(ResultadoAccion {
@@ -418,6 +463,10 @@ fn simular(e: &Escena, con_malla: bool) -> Informe {
         });
     }
 
+    let t = Instant::now();
+    let derrumbe = derrumbar(&mut est, &mut w);
+    let t_derrumbe = ms(t);
+
     let (malla, mallado) = if con_malla {
         let t = Instant::now();
         let (mut tri, mut ver) = (0, 0);
@@ -442,11 +491,13 @@ fn simular(e: &Escena, con_malla: bool) -> Informe {
         nombre: e.nombre.clone(),
         mundo_inicial,
         acciones,
+        derrumbe,
         mundo_final: estado(&w),
         malla,
         tiempos_ms: Tiempos {
             construir,
             acciones: t_acciones,
+            derrumbe: t_derrumbe,
             mallado,
         },
     }

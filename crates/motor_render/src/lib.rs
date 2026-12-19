@@ -128,8 +128,15 @@ impl GpuMesh {
     }
 }
 
-/// Niveles de detalle: 0 (completo) y 3 más, cada uno a mitad de resolución.
-const NIVELES: usize = 4;
+/// Niveles de detalle: 0 (completo) y varios más, cada uno a mitad de
+/// resolución, hasta que el nivel más grueso tenga chunks de 16 m o más.
+const NIVELES: usize = if VOXEL_SIZE < 0.1 {
+    5
+} else if VOXEL_SIZE > 0.2 {
+    3
+} else {
+    4
+};
 /// Cuadros que una malla que ya no hace falta se guarda antes de liberarla.
 const GRACIA: u64 = 90;
 
@@ -285,7 +292,8 @@ impl Renderer {
             levels: (0..NIVELES).map(|_| Nivel::default()).collect(),
             draw_list: Vec::new(),
             frame: 0,
-            lod_distance: 48.0,
+            // 384 vóxeles: 48 m con vóxeles de 12,5 cm, 24 m con 6,25 cm.
+            lod_distance: 384.0 * VOXEL_SIZE,
             stream_budget: 192,
             depth: None,
         }

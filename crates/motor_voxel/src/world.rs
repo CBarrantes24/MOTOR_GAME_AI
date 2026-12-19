@@ -5,7 +5,7 @@ use serde::Serialize;
 use std::collections::VecDeque;
 
 /// Vecinos por cara (6-conectividad).
-const NEIGHBORS: [IVec3; 6] = [
+pub(crate) const NEIGHBORS: [IVec3; 6] = [
     IVec3::X,
     IVec3::NEG_X,
     IVec3::Y,
@@ -339,7 +339,41 @@ impl World {
 
     /// Recorre desde cada semilla; si el componente no llega a un ancla, se
     /// retira del mundo y se devuelve como escombro.
-    fn release_unsupported(
+    /// Retira del mundo los vóxeles dados y los devuelve como un escombro.
+    pub(crate) fn detach(&mut self, order: Vec<IVec3>, dirty: &mut FxHashSet<IVec3>) -> Debris {
+        let mut voxels = Vec::with_capacity(order.len());
+        let mut mass = 0.0f32;
+        let mut weighted = Vec3::ZERO;
+        let (mut min, mut max) = (IVec3::MAX, IVec3::MIN);
+        let vol = VOXEL_SIZE * VOXEL_SIZE * VOXEL_SIZE;
+        for p in order {
+            let m = self.set(p, Material::Aire);
+            if !m.is_solid() {
+                continue;
+            }
+            mark_dirty(dirty, p);
+            let kg = m.density() * vol;
+            mass += kg;
+            weighted += (p.as_vec3() + Vec3::splat(0.5)) * kg;
+            min = min.min(p);
+            max = max.max(p);
+            voxels.push((p, m));
+        }
+        let center_of_mass = if mass > 0.0 {
+            weighted / mass
+        } else {
+            Vec3::ZERO
+        };
+        Debris {
+            voxels,
+            mass_kg: mass,
+            center_of_mass,
+            min,
+            max,
+        }
+    }
+
+    pub(crate) fn release_unsupported(
         &mut self,
         seeds: &[IVec3],
         dirty: &mut FxHashSet<IVec3>,
@@ -379,39 +413,13 @@ impl World {
                 continue;
             }
 
-            let mut voxels = Vec::with_capacity(order.len());
-            let mut mass = 0.0f32;
-            let mut weighted = Vec3::ZERO;
-            let (mut min, mut max) = (IVec3::MAX, IVec3::MIN);
-            let vol = VOXEL_SIZE * VOXEL_SIZE * VOXEL_SIZE;
-            for p in order {
-                let m = self.set(p, Material::Aire);
-                mark_dirty(dirty, p);
-                let kg = m.density() * vol;
-                mass += kg;
-                weighted += (p.as_vec3() + Vec3::splat(0.5)) * kg;
-                min = min.min(p);
-                max = max.max(p);
-                voxels.push((p, m));
-            }
-            let center_of_mass = if mass > 0.0 {
-                weighted / mass
-            } else {
-                Vec3::ZERO
-            };
-            debris.push(Debris {
-                voxels,
-                mass_kg: mass,
-                center_of_mass,
-                min,
-                max,
-            });
+            debris.push(self.detach(order, dirty));
         }
         debris
     }
 }
 
-fn mark_dirty(dirty: &mut FxHashSet<IVec3>, p: IVec3) {
+pub(crate) fn mark_dirty(dirty: &mut FxHashSet<IVec3>, p: IVec3) {
     let (c, l) = split(p);
     dirty.insert(c);
     // Las caras en el borde del chunk afectan la malla del vecino.

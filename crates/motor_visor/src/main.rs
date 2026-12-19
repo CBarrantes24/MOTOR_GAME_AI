@@ -19,7 +19,8 @@ use glam::{Mat4, Vec2, Vec3};
 use motor_escena::Escena;
 use motor_fisica::{Escombros, Evento, Intencion, Personaje};
 use motor_render::{Camera, GpuMesh, Renderer};
-use motor_voxel::{Explosion, VOXEL_SIZE, World, mesh};
+use motor_voxel::estructura::Estructuras;
+use motor_voxel::{Explosion, ExplosionResult, VOXEL_SIZE, World, mesh};
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -52,6 +53,7 @@ struct Estado {
     saltar: bool,
     acumulado: f32,
     escombros: Escombros,
+    estructuras: Estructuras,
     mallas_escombros: HashMap<u64, GpuMesh>,
     ultimo: Instant,
     fps_t: Instant,
@@ -148,6 +150,7 @@ impl App {
             saltar: false,
             acumulado: 0.0,
             escombros: Escombros::new(),
+            estructuras: Estructuras::new(),
             mallas_escombros: HashMap::new(),
             ultimo: Instant::now(),
             fps_t: Instant::now(),
@@ -201,26 +204,37 @@ impl Estado {
     fn explotar(&mut self, nombre: &str, e: Explosion) {
         let t = Instant::now();
         let centro = e.center;
-        let r = self.mundo.explode(e);
+        // La explosión pasa por el modelo estructural: mide cargas antes y después
+        // y deja en cola el daño progresivo de los muros y columnas afectados.
+        let r = self.estructuras.explotar(&mut self.mundo, e);
+        let (destruidos, sueltos) = self.aplicar(r, Some(centro));
+        println!(
+            "{}: {} vóxeles destruidos, {} escombros sueltos ({:.2} ms)",
+            nombre,
+            destruidos,
+            sueltos,
+            t.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+
+    /// Lleva al render y a la física el resultado de una explosión o de un daño estructural.
+    fn aplicar(&mut self, r: ExplosionResult, centro: Option<Vec3>) -> (usize, usize) {
+        if r.dirty_chunks.is_empty() && r.debris.is_empty() {
+            return (0, 0);
+        }
         self.renderer.sync_chunks(&self.mundo, &r.dirty_chunks);
         self.escombros.mundo_cambio(&self.mundo, &r.dirty_chunks);
         let sueltos = r.debris.len();
         for d in r.debris {
             let malla = mesh::mesh_voxels(&d.voxels, d.min);
             let min = d.min;
-            let id = self.escombros.agregar(&self.mundo, d, Some(centro));
+            let id = self.escombros.agregar(&self.mundo, d, centro);
             let inicial = Mat4::from_translation(min.as_vec3() * VOXEL_SIZE);
             if let Some(g) = self.renderer.create_mesh(&malla, inicial) {
                 self.mallas_escombros.insert(id, g);
             }
         }
-        println!(
-            "{}: {} vóxeles destruidos, {} escombros sueltos ({:.2} ms)",
-            nombre,
-            r.destroyed.len(),
-            sueltos,
-            t.elapsed().as_secs_f64() * 1000.0
-        );
+        (r.destroyed.len(), sueltos)
     }
 
     fn actualizar(&mut self, dt: f32) {
@@ -284,6 +298,16 @@ impl Estado {
                 1.0
             };
             self.camara.position += mov.normalize_or_zero() * 12.0 * rapido * dt;
+        }
+
+        // Integridad estructural: grietas que avanzan y derrumbes en cadena.
+        if self.estructuras.activo() {
+            let antes = self.estructuras.colapsos;
+            let r = self.estructuras.paso(&mut self.mundo, dt);
+            let (polvo, piezas) = self.aplicar(r, None);
+            if self.estructuras.colapsos > antes {
+                println!("¡derrumbe! {polvo} vóxeles hechos polvo, {piezas} piezas cayendo");
+            }
         }
 
         // Escombros: simular, mover sus mallas y pegar al mundo los que se detienen.

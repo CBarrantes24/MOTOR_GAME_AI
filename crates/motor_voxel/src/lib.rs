@@ -11,6 +11,7 @@
 //! Escala: un vóxel mide [`VOXEL_SIZE`] metros.
 
 mod chunk;
+pub mod estructura;
 pub mod lod;
 mod material;
 pub mod mesh;
@@ -20,8 +21,7 @@ pub use chunk::{CHUNK_SIZE, CHUNK_VOLUME, Chunk};
 pub use material::Material;
 pub use world::{Debris, Explosion, ExplosionResult, World};
 
-/// Tamaño de un vóxel en metros (12,5 cm).
-pub const VOXEL_SIZE: f32 = 0.125;
+include!(concat!(env!("OUT_DIR"), "/tamano_voxel.rs"));
 
 /// Metros a vóxeles (redondeado).
 #[inline]

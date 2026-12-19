@@ -81,6 +81,48 @@ impl Material {
         }
     }
 
+    /// ¿Es parte del terreno (no de una construcción)? El terreno sostiene
+    /// pero no se analiza como estructura.
+    pub fn is_ground(self) -> bool {
+        matches!(
+            self,
+            Material::RocaBase | Material::Tierra | Material::Asfalto | Material::Vegetacion
+        )
+    }
+
+    /// Resistencia relativa a compresión de un vóxel que sostiene peso
+    /// (concreto = 1).
+    pub fn strength(self) -> f32 {
+        match self {
+            Material::Aire => 0.0,
+            Material::Vidrio | Material::Vegetacion => 0.05,
+            Material::Madera => 0.4,
+            Material::Tierra => 0.3,
+            Material::Ladrillo => 0.6,
+            Material::Asfalto => 0.5,
+            Material::Concreto => 1.0,
+            Material::Metal => 2.5,
+            Material::RocaBase => 10.0,
+        }
+    }
+
+    /// Cuánto puede volar en horizontal sin apoyo debajo (metros): una losa
+    /// de concreto aguanta 6 m desde su muro, una de ladrillo 1,5 m.
+    pub fn span_m(self) -> f32 {
+        match self {
+            Material::Aire => 0.0,
+            Material::Vidrio => 0.5,
+            Material::Tierra => 1.0,
+            Material::Ladrillo => 1.5,
+            Material::Vegetacion => 1.5,
+            Material::Asfalto => 2.0,
+            Material::Madera => 3.0,
+            Material::Concreto => 6.0,
+            Material::Metal => 10.0,
+            Material::RocaBase => 100.0,
+        }
+    }
+
     /// Densidad en kg/m³, para calcular la masa de los escombros.
     pub fn density(self) -> f32 {
         match self {
