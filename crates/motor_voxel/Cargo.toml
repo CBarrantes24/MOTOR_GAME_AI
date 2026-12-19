@@ -1,0 +1,12 @@
+[package]
+name = "motor_voxel"
+description = "Mundo de vóxeles destructible por chunks: materiales, destrucción, integridad estructural y mallado."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+glam.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+schemars.workspace = true

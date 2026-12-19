@@ -1,0 +1,13 @@
+[package]
+name = "motor_escena"
+description = "Formato de escena en JSON (con JSON Schema) y construcción del mundo a partir de él."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+motor_voxel.workspace = true
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true

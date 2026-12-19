@@ -1,0 +1,61 @@
+{
+  "nombre": "Ladera de ejemplo",
+  "suelo": {
+    "ancho": 256,
+    "fondo": 256,
+    "capas_tierra": 2
+  },
+  "elementos": [
+    {
+      "tipo": "barrio",
+      "origen": [
+        8,
+        3,
+        8
+      ],
+      "casas_x": 6,
+      "casas_z": 5,
+      "pendiente": 6,
+      "pisos_max": 3,
+      "semilla": 1987
+    },
+    {
+      "tipo": "edificio",
+      "origen": [
+        180,
+        3,
+        40
+      ],
+      "ancho": 40,
+      "fondo": 32,
+      "pisos": 8,
+      "altura_piso": 12,
+      "material_muros": "concreto",
+      "material_losas": "concreto",
+      "ventanas": true,
+      "puerta": true
+    }
+  ],
+  "acciones": [
+    {
+      "tipo": "explosion",
+      "centro": [
+        40.0,
+        10.0,
+        10.0
+      ],
+      "radio": 6.0,
+      "potencia": 5
+    },
+    {
+      "tipo": "explosion",
+      "centro": [
+        181.0,
+        20.0,
+        41.0
+      ],
+      "radio": 4.0,
+      "potencia": 9
+    }
+  ]
+}

@@ -1,0 +1,104 @@
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// Material de un vóxel. Se guarda en un byte.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum Material {
+    /// Vacío.
+    #[default]
+    Aire = 0,
+    /// Base indestructible del mapa. Todo lo que no esté conectado a ella se cae.
+    RocaBase = 1,
+    Tierra = 2,
+    Concreto = 3,
+    Ladrillo = 4,
+    Madera = 5,
+    Vidrio = 6,
+    Metal = 7,
+}
+
+impl Material {
+    pub const ALL: [Material; 8] = [
+        Material::Aire,
+        Material::RocaBase,
+        Material::Tierra,
+        Material::Concreto,
+        Material::Ladrillo,
+        Material::Madera,
+        Material::Vidrio,
+        Material::Metal,
+    ];
+
+    #[inline]
+    pub fn from_u8(v: u8) -> Material {
+        Self::ALL.get(v as usize).copied().unwrap_or(Material::Aire)
+    }
+
+    #[inline]
+    pub fn is_solid(self) -> bool {
+        self != Material::Aire
+    }
+
+    /// Ancla estructural: lo conectado a un ancla no se cae.
+    #[inline]
+    pub fn is_anchor(self) -> bool {
+        self == Material::RocaBase
+    }
+
+    /// Potencia mínima que hace falta para romperlo (0 = aire, 255 = indestructible).
+    pub fn hardness(self) -> u8 {
+        match self {
+            Material::Aire => 0,
+            Material::Vidrio => 1,
+            Material::Madera => 2,
+            Material::Tierra => 3,
+            Material::Ladrillo => 4,
+            Material::Concreto => 6,
+            Material::Metal => 9,
+            Material::RocaBase => 255,
+        }
+    }
+
+    /// Densidad en kg/m³, para calcular la masa de los escombros.
+    pub fn density(self) -> f32 {
+        match self {
+            Material::Aire => 0.0,
+            Material::Madera => 600.0,
+            Material::Tierra => 1500.0,
+            Material::Ladrillo => 1900.0,
+            Material::Concreto => 2400.0,
+            Material::Vidrio => 2500.0,
+            Material::RocaBase => 2700.0,
+            Material::Metal => 7850.0,
+        }
+    }
+
+    /// Color base RGB lineal 0..1.
+    pub fn color(self) -> [f32; 3] {
+        match self {
+            Material::Aire => [0.0, 0.0, 0.0],
+            Material::RocaBase => [0.25, 0.25, 0.27],
+            Material::Tierra => [0.40, 0.30, 0.20],
+            Material::Concreto => [0.62, 0.62, 0.60],
+            Material::Ladrillo => [0.62, 0.30, 0.20],
+            Material::Madera => [0.55, 0.40, 0.25],
+            Material::Vidrio => [0.70, 0.85, 0.95],
+            Material::Metal => [0.45, 0.47, 0.50],
+        }
+    }
+}

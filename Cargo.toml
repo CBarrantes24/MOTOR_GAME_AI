@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = ["crates/motor_voxel", "crates/motor_escena", "crates/motor_cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+glam = { version = "0.30", features = ["serde"] }
+rustc-hash = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = "1"
+motor_voxel = { path = "crates/motor_voxel" }
+motor_escena = { path = "crates/motor_escena" }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

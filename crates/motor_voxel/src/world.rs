@@ -1,0 +1,389 @@
+use crate::{CHUNK_SIZE, Chunk, Material, VOXEL_SIZE};
+use glam::{IVec3, Vec3};
+use rustc_hash::{FxHashMap, FxHashSet};
+use serde::Serialize;
+use std::collections::VecDeque;
+
+/// Vecinos por cara (6-conectividad).
+const NEIGHBORS: [IVec3; 6] = [
+    IVec3::X,
+    IVec3::NEG_X,
+    IVec3::Y,
+    IVec3::NEG_Y,
+    IVec3::Z,
+    IVec3::NEG_Z,
+];
+
+/// Mundo de vóxeles dividido en chunks de 32³. Los chunks vacíos no ocupan memoria.
+#[derive(Default, Clone)]
+pub struct World {
+    chunks: FxHashMap<IVec3, Chunk>,
+    /// Límite de vóxeles que recorre la comprobación de integridad desde cada
+    /// punto. Si una pieza es más grande que esto se asume apoyada (evita
+    /// recorrer la ciudad entera tras cada disparo).
+    pub support_search_limit: usize,
+}
+
+/// Una explosión o impacto: esfera de destrucción.
+#[derive(Clone, Copy, Debug)]
+pub struct Explosion {
+    /// Centro en coordenadas de vóxel (puede tener decimales).
+    pub center: Vec3,
+    /// Radio en vóxeles.
+    pub radius: f32,
+    /// Potencia: rompe materiales con dureza menor o igual.
+    pub power: u8,
+}
+
+/// Pieza que quedó sin apoyo y se separa del mundo como cuerpo rígido.
+#[derive(Clone, Debug, Serialize)]
+pub struct Debris {
+    pub voxels: Vec<(IVec3, Material)>,
+    /// Masa en kg.
+    pub mass_kg: f32,
+    /// Centro de masa en coordenadas de vóxel.
+    pub center_of_mass: Vec3,
+    pub min: IVec3,
+    pub max: IVec3,
+}
+
+/// Resultado de aplicar una explosión.
+#[derive(Clone, Debug, Default)]
+pub struct ExplosionResult {
+    /// Vóxeles pulverizados por la explosión.
+    pub destroyed: Vec<(IVec3, Material)>,
+    /// Piezas que perdieron apoyo (ya fueron retiradas del mundo).
+    pub debris: Vec<Debris>,
+    /// Chunks modificados, para volver a mallarlos.
+    pub dirty_chunks: Vec<IVec3>,
+}
+
+#[inline]
+fn split(p: IVec3) -> (IVec3, IVec3) {
+    let c = p.div_euclid(IVec3::splat(CHUNK_SIZE));
+    (c, p - c * CHUNK_SIZE)
+}
+
+impl World {
+    pub fn new() -> Self {
+        Self {
+            chunks: FxHashMap::default(),
+            support_search_limit: 250_000,
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, p: IVec3) -> Material {
+        let (c, l) = split(p);
+        self.chunks.get(&c).map_or(Material::Aire, |ch| ch.get(l))
+    }
+
+    /// Escribe un vóxel y devuelve el material anterior.
+    pub fn set(&mut self, p: IVec3, m: Material) -> Material {
+        let (c, l) = split(p);
+        if m.is_solid() {
+            self.chunks.entry(c).or_default().set(l, m)
+        } else if let Some(ch) = self.chunks.get_mut(&c) {
+            let old = ch.set(l, m);
+            if ch.is_empty() {
+                self.chunks.remove(&c);
+            }
+            old
+        } else {
+            Material::Aire
+        }
+    }
+
+    /// Rellena la caja [min, max] (inclusive) con un material.
+    pub fn fill_box(&mut self, min: IVec3, max: IVec3, m: Material) {
+        let (lo, hi) = (min.min(max), min.max(max));
+        for y in lo.y..=hi.y {
+            for z in lo.z..=hi.z {
+                for x in lo.x..=hi.x {
+                    self.set(IVec3::new(x, y, z), m);
+                }
+            }
+        }
+    }
+
+    pub fn chunk(&self, key: IVec3) -> Option<&Chunk> {
+        self.chunks.get(&key)
+    }
+
+    /// Claves de los chunks con contenido, ordenadas (orden determinista).
+    pub fn chunk_keys(&self) -> Vec<IVec3> {
+        let mut keys: Vec<IVec3> = self.chunks.keys().copied().collect();
+        keys.sort_by_key(|k| (k.y, k.z, k.x));
+        keys
+    }
+
+    pub fn chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
+
+    pub fn solid_count(&self) -> u64 {
+        self.chunks.values().map(|c| c.solid_count() as u64).sum()
+    }
+
+    /// Aplica una explosión: pulveriza lo que su potencia puede romper dentro
+    /// de la esfera y luego suelta como escombros las piezas sin apoyo.
+    pub fn explode(&mut self, e: Explosion) -> ExplosionResult {
+        let mut out = ExplosionResult::default();
+        let r = e.radius.max(0.0);
+        let lo = (e.center - Vec3::splat(r)).floor().as_ivec3();
+        let hi = (e.center + Vec3::splat(r)).ceil().as_ivec3();
+        let r2 = r * r;
+        let mut dirty = FxHashSet::default();
+
+        for y in lo.y..=hi.y {
+            for z in lo.z..=hi.z {
+                for x in lo.x..=hi.x {
+                    let p = IVec3::new(x, y, z);
+                    let d = p.as_vec3() + Vec3::splat(0.5) - e.center;
+                    if d.length_squared() > r2 {
+                        continue;
+                    }
+                    let m = self.get(p);
+                    if m.is_solid() && m.hardness() <= e.power {
+                        self.set(p, Material::Aire);
+                        out.destroyed.push((p, m));
+                        mark_dirty(&mut dirty, p);
+                    }
+                }
+            }
+        }
+
+        // Semillas: vecinos sólidos de lo destruido.
+        let mut seeds: Vec<IVec3> = Vec::new();
+        let mut seen = FxHashSet::default();
+        for (p, _) in &out.destroyed {
+            for n in NEIGHBORS {
+                let q = *p + n;
+                if self.get(q).is_solid() && seen.insert(q) {
+                    seeds.push(q);
+                }
+            }
+        }
+        seeds.sort_by_key(|q| (q.y, q.z, q.x));
+
+        out.debris = self.release_unsupported(&seeds, &mut dirty);
+        let mut dirty: Vec<IVec3> = dirty.into_iter().collect();
+        dirty.sort_by_key(|k| (k.y, k.z, k.x));
+        out.dirty_chunks = dirty;
+        out
+    }
+
+    /// Recorre desde cada semilla; si el componente no llega a un ancla, se
+    /// retira del mundo y se devuelve como escombro.
+    fn release_unsupported(
+        &mut self,
+        seeds: &[IVec3],
+        dirty: &mut FxHashSet<IVec3>,
+    ) -> Vec<Debris> {
+        let mut supported: FxHashSet<IVec3> = FxHashSet::default();
+        let mut debris = Vec::new();
+
+        for &seed in seeds {
+            if supported.contains(&seed) || !self.get(seed).is_solid() {
+                continue;
+            }
+            let mut visited: FxHashSet<IVec3> = FxHashSet::default();
+            let mut order: Vec<IVec3> = Vec::new();
+            let mut queue = VecDeque::from([seed]);
+            visited.insert(seed);
+            let mut anchored = false;
+
+            while let Some(p) = queue.pop_front() {
+                order.push(p);
+                if self.get(p).is_anchor()
+                    || supported.contains(&p)
+                    || order.len() > self.support_search_limit
+                {
+                    anchored = true;
+                    break;
+                }
+                for n in NEIGHBORS {
+                    let q = p + n;
+                    if self.get(q).is_solid() && visited.insert(q) {
+                        queue.push_back(q);
+                    }
+                }
+            }
+
+            if anchored {
+                supported.extend(visited);
+                continue;
+            }
+
+            let mut voxels = Vec::with_capacity(order.len());
+            let mut mass = 0.0f32;
+            let mut weighted = Vec3::ZERO;
+            let (mut min, mut max) = (IVec3::MAX, IVec3::MIN);
+            let vol = VOXEL_SIZE * VOXEL_SIZE * VOXEL_SIZE;
+            for p in order {
+                let m = self.set(p, Material::Aire);
+                mark_dirty(dirty, p);
+                let kg = m.density() * vol;
+                mass += kg;
+                weighted += (p.as_vec3() + Vec3::splat(0.5)) * kg;
+                min = min.min(p);
+                max = max.max(p);
+                voxels.push((p, m));
+            }
+            let center_of_mass = if mass > 0.0 {
+                weighted / mass
+            } else {
+                Vec3::ZERO
+            };
+            debris.push(Debris {
+                voxels,
+                mass_kg: mass,
+                center_of_mass,
+                min,
+                max,
+            });
+        }
+        debris
+    }
+}
+
+fn mark_dirty(dirty: &mut FxHashSet<IVec3>, p: IVec3) {
+    let (c, l) = split(p);
+    dirty.insert(c);
+    // Las caras en el borde del chunk afectan la malla del vecino.
+    for axis in 0..3 {
+        if l[axis] == 0 {
+            let mut o = IVec3::ZERO;
+            o[axis] = -1;
+            dirty.insert(c + o);
+        } else if l[axis] == CHUNK_SIZE - 1 {
+            let mut o = IVec3::ZERO;
+            o[axis] = 1;
+            dirty.insert(c + o);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ground(w: &mut World) {
+        w.fill_box(
+            IVec3::new(-8, 0, -8),
+            IVec3::new(40, 0, 40),
+            Material::RocaBase,
+        );
+    }
+
+    #[test]
+    fn explosion_removes_soft_keeps_hard() {
+        let mut w = World::new();
+        ground(&mut w);
+        w.fill_box(IVec3::new(0, 1, 0), IVec3::new(9, 5, 0), Material::Ladrillo);
+        w.set(IVec3::new(5, 3, 0), Material::Metal);
+        let r = w.explode(Explosion {
+            center: Vec3::new(5.5, 3.5, 0.5),
+            radius: 2.0,
+            power: 5,
+        });
+        assert!(!r.destroyed.is_empty());
+        let metal = IVec3::new(5, 3, 0);
+        assert!(
+            !r.destroyed.iter().any(|(p, _)| *p == metal),
+            "el metal resiste potencia 5"
+        );
+        // Quedó flotando sin el ladrillo alrededor: sale como escombro intacto.
+        assert!(
+            r.debris
+                .iter()
+                .any(|d| d.voxels.contains(&(metal, Material::Metal)))
+        );
+        assert_eq!(w.get(IVec3::new(4, 3, 0)), Material::Aire);
+    }
+
+    #[test]
+    fn cutting_a_column_drops_the_top() {
+        let mut w = World::new();
+        ground(&mut w);
+        // Columna de concreto de 1x10 con una losa encima.
+        w.fill_box(
+            IVec3::new(5, 1, 5),
+            IVec3::new(5, 10, 5),
+            Material::Concreto,
+        );
+        w.fill_box(
+            IVec3::new(3, 11, 3),
+            IVec3::new(7, 11, 7),
+            Material::Concreto,
+        );
+        let before = w.solid_count();
+        let r = w.explode(Explosion {
+            center: Vec3::new(5.5, 4.5, 5.5),
+            radius: 0.9,
+            power: 6,
+        });
+        assert_eq!(r.destroyed.len(), 1);
+        assert_eq!(r.debris.len(), 1, "la parte de arriba se suelta");
+        let d = &r.debris[0];
+        assert_eq!(d.voxels.len(), 6 + 25);
+        assert!(d.mass_kg > 0.0);
+        assert_eq!(w.solid_count(), before - 1 - 31);
+        // Lo de abajo sigue en pie.
+        assert_eq!(w.get(IVec3::new(5, 3, 5)), Material::Concreto);
+    }
+
+    #[test]
+    fn supported_structure_does_not_fall() {
+        let mut w = World::new();
+        ground(&mut w);
+        // Arco: dos columnas y viga; romper una columna no tumba la viga.
+        w.fill_box(IVec3::new(0, 1, 0), IVec3::new(0, 6, 0), Material::Concreto);
+        w.fill_box(IVec3::new(8, 1, 0), IVec3::new(8, 6, 0), Material::Concreto);
+        w.fill_box(IVec3::new(0, 7, 0), IVec3::new(8, 7, 0), Material::Concreto);
+        let r = w.explode(Explosion {
+            center: Vec3::new(0.5, 3.5, 0.5),
+            radius: 0.9,
+            power: 6,
+        });
+        assert!(
+            r.debris.is_empty(),
+            "la viga sigue apoyada en la otra columna"
+        );
+    }
+
+    #[test]
+    fn deterministic() {
+        let build = || {
+            let mut w = World::new();
+            ground(&mut w);
+            w.fill_box(
+                IVec3::new(0, 1, 0),
+                IVec3::new(20, 12, 20),
+                Material::Ladrillo,
+            );
+            w
+        };
+        let e = Explosion {
+            center: Vec3::new(10.0, 6.0, 10.0),
+            radius: 7.5,
+            power: 5,
+        };
+        let (mut a, mut b) = (build(), build());
+        let (ra, rb) = (a.explode(e), b.explode(e));
+        assert_eq!(ra.destroyed, rb.destroyed);
+        assert_eq!(ra.debris.len(), rb.debris.len());
+        assert_eq!(ra.dirty_chunks, rb.dirty_chunks);
+    }
+
+    #[test]
+    fn negative_coordinates() {
+        let mut w = World::new();
+        let p = IVec3::new(-1, -33, -64);
+        w.set(p, Material::Madera);
+        assert_eq!(w.get(p), Material::Madera);
+        assert_eq!(w.get(p + IVec3::X), Material::Aire);
+        w.set(p, Material::Aire);
+        assert_eq!(w.chunk_count(), 0);
+    }
+}
