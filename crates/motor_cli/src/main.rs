@@ -19,6 +19,12 @@
 //!                                 usar. Sin --zona: Comuna 13, Medellín, o la
 //!                                 zona del archivo si se da --osm (exportado de
 //!                                 openstreetmap.org); con --osm solo baja el relieve.
+//!                                 Con --personajes además llena el mapa de gente.
+//!   motor personajes <escena.json> [--zombies N] [--pandilleros N] [--civiles N]
+//!                 [--policias N] [--radio M]
+//!                                 Agrega a la escena dos pandillas enemigas,
+//!                                 zombies, civiles y policías repartidos por
+//!                                 las calles cerca del punto de inicio.
 
 use motor_escena::Escena;
 use motor_juego::{camara_por_defecto, derrumbar, ms};
@@ -49,6 +55,7 @@ fn main() -> ExitCode {
         Some("mapa") if args.get(1).map(String::as_str) == Some("descargar") => {
             mapa_descargar(&args[1..])
         }
+        Some("personajes") => personajes(&args),
         _ => Err(AYUDA.to_string()),
     };
     match res {
@@ -60,7 +67,7 @@ fn main() -> ExitCode {
     }
 }
 
-const AYUDA: &str = "uso: motor <esquema | ejemplo [ciudad] | validar <escena.json> | simular <escena.json> [--segundos S] [--sin-malla] | guia | captura <escena.json> <salida.png> [--camara x,y,z,yaw,pitch] [--ancho N] [--alto N] [--con-acciones [--segundos S]] [--niebla M] | derrumbe <escena.json> [--segundos S] | rendimiento <escena.json> [--cuadros N] [--lod metros|no] [--ancho N] [--alto N] | mapa descargar <carpeta> [--zona sur,oeste,norte,este] [--nombre N] [--sin-osm | --osm archivo.osm]>";
+const AYUDA: &str = "uso: motor <esquema | ejemplo [ciudad] | validar <escena.json> | simular <escena.json> [--segundos S] [--sin-malla] | guia | captura <escena.json> <salida.png> [--camara x,y,z,yaw,pitch] [--ancho N] [--alto N] [--con-acciones [--segundos S]] [--niebla M] | derrumbe <escena.json> [--segundos S] | rendimiento <escena.json> [--cuadros N] [--lod metros|no] [--ancho N] [--alto N] | mapa descargar <carpeta> [--zona sur,oeste,norte,este] [--nombre N] [--sin-osm | --osm archivo.osm] [--personajes] | personajes <escena.json> [--zombies N] [--pandilleros N] [--civiles N] [--policias N] [--radio M]>";
 
 /// Mide cuánto tarda en dibujarse la escena desde el punto de inicio,
 /// mirando a los cuatro puntos cardinales.
@@ -201,6 +208,10 @@ fn mapa_descargar(args: &[String]) -> Result<(), String> {
         "elementos": [ { "tipo": "mapa_real", "carpeta": carpeta } ],
         "acciones": []
     });
+    let mut escena = escena;
+    if args.iter().any(|a| a == "--personajes") {
+        poblar(&mut escena, args)?;
+    }
     let ruta = dir.join("escena.json");
     std::fs::write(
         &ruta,
@@ -217,6 +228,104 @@ fn mapa_descargar(args: &[String]) -> Result<(), String> {
         ),
         "tiempo_ms": ms(t),
         "atribucion": "Datos © colaboradores de OpenStreetMap (ODbL); relieve: Mapzen Terrain Tiles (AWS Open Data)",
+    }))
+}
+
+/// Agrega a una escena (JSON) facciones y grupos de personajes repartidos por
+/// las calles alrededor del punto de inicio. Cantidades con --zombies,
+/// --pandilleros (por pandilla), --civiles y --policias; zona con --radio.
+fn poblar(escena: &mut serde_json::Value, args: &[String]) -> Result<serde_json::Value, String> {
+    let num = |nombre: &str, def: u32| -> Result<u32, String> {
+        match opcion(args, nombre) {
+            Some(t) => t
+                .parse::<u32>()
+                .map_err(|_| format!("{nombre} espera un número entero")),
+            None => Ok(def),
+        }
+    };
+    let zombies = num("--zombies", 40)?;
+    let pandilleros = num("--pandilleros", 8)?;
+    let civiles = num("--civiles", 25)?;
+    let policias = num("--policias", 4)?;
+    let radio: f32 = match opcion(args, "--radio") {
+        Some(t) => t.parse().map_err(|_| "--radio espera metros")?,
+        None => 120.0,
+    };
+    if zombies + pandilleros * 2 + civiles + policias > 2000 {
+        return Err("máximo 2000 personajes en total".into());
+    }
+    let o = escena
+        .as_object_mut()
+        .ok_or("la escena no es un objeto JSON")?;
+    let facciones = o
+        .entry("facciones")
+        .or_insert_with(|| serde_json::json!([]))
+        .as_array_mut()
+        .ok_or("`facciones` debe ser una lista")?;
+    for f in [
+        serde_json::json!({ "nombre": "los_del_cerro", "hostiles": ["la_oficina"], "color": [0.85, 0.2, 0.15] }),
+        serde_json::json!({ "nombre": "la_oficina", "color": [0.15, 0.35, 0.85] }),
+    ] {
+        if !facciones.iter().any(|x| x["nombre"] == f["nombre"]) {
+            facciones.push(f);
+        }
+    }
+    let grupos = [
+        ("zombie", None, zombies),
+        ("pandillero", Some("los_del_cerro"), pandilleros),
+        ("pandillero", Some("la_oficina"), pandilleros),
+        ("civil", None, civiles),
+        ("policia", None, policias),
+    ];
+    let actores = o
+        .entry("actores")
+        .or_insert_with(|| serde_json::json!([]))
+        .as_array_mut()
+        .ok_or("`actores` debe ser una lista")?;
+    let mut agregados = serde_json::Map::new();
+    for (tipo, faccion, cantidad) in grupos {
+        if cantidad == 0 {
+            continue;
+        }
+        let mut g = serde_json::json!({ "tipo": tipo, "cantidad": cantidad, "radio": radio });
+        if let Some(f) = faccion {
+            g["faccion"] = f.into();
+        }
+        actores.push(g);
+        let clave = faccion.unwrap_or(tipo).to_string();
+        agregados.insert(clave, cantidad.into());
+    }
+    Ok(serde_json::Value::Object(agregados))
+}
+
+/// `motor personajes <escena.json> [...]`: pobla una escena que ya existe.
+fn personajes(args: &[String]) -> Result<(), String> {
+    let ruta = args
+        .get(1)
+        .filter(|a| !a.starts_with("--"))
+        .ok_or("falta la escena, por ejemplo: motor personajes mapas/mi_zona/escena.json")?;
+    let txt = std::fs::read_to_string(ruta).map_err(|e| format!("no se pudo leer {ruta}: {e}"))?;
+    let mut v: serde_json::Value =
+        serde_json::from_str(&txt).map_err(|e| format!("JSON inválido: {e}"))?;
+    let agregados = poblar(&mut v, args)?;
+    // Validar antes de escribir.
+    let e: Escena = serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
+    let problemas = e.validar();
+    if !problemas.is_empty() {
+        return Err(problemas.join("; "));
+    }
+    std::fs::write(
+        ruta,
+        serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("no se pudo escribir {ruta}: {e}"))?;
+    let total: usize = e.actores.iter().map(|g| g.cantidad as usize).sum();
+    imprimir(&serde_json::json!({
+        "ok": true,
+        "escena": ruta,
+        "agregados": agregados,
+        "personajes_en_la_escena": total,
+        "siguiente": format!("./target/release/motor-visor {ruta}"),
     }))
 }
 
@@ -289,8 +398,12 @@ fn captura(args: &[String]) -> Result<(), String> {
         let mallas = p.mallas_actores();
         (p.mundo, mallas)
     } else {
-        let mundo = escena.construir();
-        let actores = motor_actores::Actores::desde_escena(&escena, &mundo);
+        let (mundo, inicio) = escena.construir_con_inicio();
+        let actores = motor_actores::Actores::desde_escena(
+            &escena,
+            &mundo,
+            inicio.map(glam::Vec3::from_array),
+        );
         let mallas = motor_juego::mallas_actores(&actores);
         (mundo, mallas)
     };

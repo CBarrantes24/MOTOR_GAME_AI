@@ -505,6 +505,8 @@ pub struct Actores {
     acumulado: f32,
     pub tiempo: f32,
     pub contadores: Contadores,
+    /// Bordes del mapa (vóxeles, en XZ): nadie sale de ahí.
+    pub limites: Option<(Vec2, Vec2)>,
 }
 
 impl Default for Actores {
@@ -554,13 +556,58 @@ fn hay_piso(mundo: &World, p: Vec3, hondo: f32) -> bool {
     (0..=(hondo as i32 + 1)).any(|k| mundo.get(IVec3::new(x, y0 - k, z)).is_solid())
 }
 
+/// Puntos (metros) al aire libre para repartir `n` personajes: columnas cuya
+/// superficie más alta es calle o tierra (no techos ni copas de árboles), dentro de
+/// `radio` metros de `centro` (vóxeles) o en todo el mapa.
+fn al_aire_libre(
+    mundo: &World,
+    e: &Escena,
+    centro: Vec3,
+    radio: Option<f32>,
+    n: u32,
+    rng: &mut u64,
+) -> Vec<(f32, Option<f32>, f32)> {
+    use motor_voxel::Material;
+    let (ancho, fondo) = (e.suelo.ancho, e.suelo.fondo);
+    let c = centro * VOXEL_SIZE;
+    let mut out = Vec::with_capacity(n as usize);
+    let mut intentos = 0;
+    while out.len() < n as usize && intentos < n * 200 {
+        intentos += 1;
+        let (x, z) = match radio {
+            Some(r) => {
+                let ang = azar(rng) * std::f32::consts::TAU;
+                let d = r * azar(rng).sqrt();
+                (c.x + ang.cos() * d, c.z + ang.sin() * d)
+            }
+            None => (azar(rng) * ancho, azar(rng) * fondo),
+        };
+        if !(1.0..ancho - 1.0).contains(&x) || !(1.0..fondo - 1.0).contains(&z) {
+            continue;
+        }
+        let y = piso(mundo, v(x), v(z), v(400.0));
+        let suelo = mundo.get(IVec3::new(
+            v(x).floor() as i32,
+            y as i32 - 1,
+            v(z).floor() as i32,
+        ));
+        if matches!(suelo, Material::Asfalto | Material::Tierra) {
+            let _ = y;
+            out.push((x, None, z));
+        }
+    }
+    out
+}
+
 /// Busca dónde pararse en la columna (x, z) (vóxeles), bajando desde `desde_y`:
 /// el primer sólido con 2 m libres encima. Devuelve la altura de los pies.
 pub fn piso(mundo: &World, x: f32, z: f32, desde_y: f32) -> f32 {
     let (ix, iz) = (x.floor() as i32, z.floor() as i32);
     let alto = v(2.0).ceil() as i32;
     let mut y = desde_y.floor() as i32;
-    let mut libres = 0;
+    // Lo que hay sobre el punto de partida se da por libre: así, pedir un
+    // punto justo encima de un piso (o un techo) aparece sobre él.
+    let mut libres = alto;
     while y > -64 {
         if mundo.get(IVec3::new(ix, y, iz)).is_solid() {
             if libres >= alto {
@@ -589,12 +636,18 @@ impl Actores {
             acumulado: 0.0,
             tiempo: 0.0,
             contadores: Contadores::default(),
+            limites: None,
         }
     }
 
     /// Facciones y personajes iniciales de una escena (el mundo ya construido).
-    pub fn desde_escena(e: &Escena, mundo: &World) -> Self {
+    /// `inicio` es el punto de inicio del jugador (vóxeles), si la escena tiene.
+    pub fn desde_escena(e: &Escena, mundo: &World, inicio: Option<Vec3>) -> Self {
         let mut a = Actores::new();
+        a.limites = Some((
+            Vec2::splat(v(0.5)),
+            Vec2::new(v(e.suelo.ancho - 0.5), v(e.suelo.fondo - 0.5)),
+        ));
         for f in &e.facciones {
             a.facciones.crear(&f.nombre, f.color);
         }
@@ -609,7 +662,12 @@ impl Actores {
                 a.facciones.fijar(id, o, Relacion::Aliado);
             }
         }
-        for g in &e.actores {
+        let centro = inicio.unwrap_or(Vec3::new(
+            v(e.suelo.ancho) * 0.5,
+            0.0,
+            v(e.suelo.fondo) * 0.5,
+        ));
+        for (k, g) in e.actores.iter().enumerate() {
             let faccion = g.faccion.as_deref().map(|f| a.facciones.crear(f, None));
             let patrulla: Vec<Vec3> = g
                 .patrulla
@@ -619,16 +677,30 @@ impl Actores {
                     Vec3::new(x, piso(mundo, x, z, v(400.0)), z)
                 })
                 .collect();
-            for i in 0..g.cantidad.min(2000) {
-                // Reparto en espiral (determinista) dentro del radio.
-                let t = i as f32 * 2.399_963;
-                let r = g.radio * ((i as f32 + 0.5) / g.cantidad as f32).sqrt();
-                let (dx, dz) = (r * t.cos(), r * t.sin());
-                let (x, y, z) = match g.en.as_slice() {
-                    [x, z] => (*x + dx, None, *z + dz),
-                    [x, y, z] => (*x + dx, Some(*y), *z + dz),
-                    _ => continue,
-                };
+            let n = g.cantidad.min(2000);
+            let puntos: Vec<(f32, Option<f32>, f32)> = match g.en.as_deref() {
+                Some(en) => {
+                    let radio = g.radio.unwrap_or(3.0);
+                    (0..n)
+                        .filter_map(|i| {
+                            // Reparto en espiral (determinista) dentro del radio.
+                            let t = i as f32 * 2.399_963;
+                            let r = radio * ((i as f32 + 0.5) / n as f32).sqrt();
+                            let (dx, dz) = (r * t.cos(), r * t.sin());
+                            match en {
+                                [x, z] => Some((*x + dx, None, *z + dz)),
+                                [x, y, z] => Some((*x + dx, Some(*y), *z + dz)),
+                                _ => None,
+                            }
+                        })
+                        .collect()
+                }
+                None => {
+                    let mut rng = 0x51_7C_C1_B7_27_22_0A_95u64 ^ ((k as u64 + 1) * 0x9E37_79B9);
+                    al_aire_libre(mundo, e, centro, g.radio, n, &mut rng)
+                }
+            };
+            for (i, (x, y, z)) in puntos.into_iter().enumerate() {
                 let id = a.aparecer(mundo, g.tipo, Vec3::new(x, 0.0, z), y, faccion);
                 if let Some(act) = a.get_mut(id) {
                     if let Some(s) = g.salud {
@@ -636,7 +708,7 @@ impl Actores {
                         act.salud_max = act.salud_max.max(act.salud);
                     }
                     if !patrulla.is_empty() {
-                        act.orden = Orden::Patrullar(patrulla.clone(), i as usize % patrulla.len());
+                        act.orden = Orden::Patrullar(patrulla.clone(), i % patrulla.len());
                     }
                 }
             }
@@ -1050,6 +1122,7 @@ impl Actores {
         let mut reanimar: Vec<usize> = Vec::new();
         let mut rng = self.rng;
         let tiempo = self.tiempo;
+        let limites = self.limites;
         let Actores {
             lista,
             facciones,
@@ -1375,6 +1448,15 @@ impl Actores {
                     },
                     dt,
                 );
+            }
+            if let Some((lo, hi)) = limites {
+                let p = &mut a.cuerpo.posicion;
+                let (x, z) = (p.x.clamp(lo.x, hi.x), p.z.clamp(lo.y, hi.y));
+                if x != p.x || z != p.z {
+                    p.x = x;
+                    p.z = z;
+                    a.paseo = None;
+                }
             }
             if a.cuerpo.en_suelo && vy < -v(11.0) {
                 // Caída: más de ~6 m duele.

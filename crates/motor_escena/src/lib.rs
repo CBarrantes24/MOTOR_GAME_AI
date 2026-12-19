@@ -79,13 +79,16 @@ pub struct GrupoActores {
     pub tipo: TipoActor,
     /// Posición en metros: `[x, z]` (aparece en lo más alto de esa columna, por
     /// ejemplo sobre un techo) o `[x, y, z]` (busca el piso desde esa altura hacia abajo).
-    pub en: Vec<f32>,
+    /// Sin `en`, se reparten por calles y terreno al aire libre (nunca en techos)
+    /// alrededor del punto de inicio del jugador (o del centro del mapa).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub en: Option<Vec<f32>>,
     /// Cuántos (se reparten dentro de `radio`).
     #[serde(default = "uno")]
     pub cantidad: u32,
-    /// Radio de reparto en metros.
-    #[serde(default = "tres")]
-    pub radio: f32,
+    /// Radio de reparto en metros (3 por defecto con `en`; sin `en`, todo el mapa).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radio: Option<f32>,
     /// Facción; por defecto la del tipo (`zombies`, `civiles`, `policia`; los pandilleros, `pandilla`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub faccion: Option<String>,
@@ -99,9 +102,6 @@ pub struct GrupoActores {
 
 fn uno() -> u32 {
     1
-}
-fn tres() -> f32 {
-    3.0
 }
 
 /// Suelo: una capa de roca base indestructible (y = 0) y tierra encima.
@@ -330,14 +330,19 @@ impl Escena {
             ));
         }
         for (i, g) in self.actores.iter().enumerate() {
-            if g.en.len() != 2 && g.en.len() != 3 {
+            if let Some(en) = &g.en
+                && en.len() != 2
+                && en.len() != 3
+            {
                 e.push(format!(
-                    "actores[{i}]: `en` debe ser [x, z] o [x, y, z] en metros"
+                    "actores[{i}]: `en` debe ser [x, z] o [x, y, z] en metros (o quítalo para repartirlos por las calles)"
                 ));
             }
-            if !(0.0..=200.0).contains(&g.radio) {
+            if let Some(r) = g.radio
+                && !(0.0..=5000.0).contains(&r)
+            {
                 e.push(format!(
-                    "actores[{i}]: radio debe estar entre 0 y 200 metros"
+                    "actores[{i}]: radio debe estar entre 0 y 5000 metros"
                 ));
             }
             if let Some(f) = &g.faccion

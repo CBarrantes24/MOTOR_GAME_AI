@@ -62,8 +62,8 @@ impl Partida {
     /// Construye el mundo, carga el guion y llama a `alIniciar`.
     pub fn nueva(escena: Escena, base: &Path) -> Result<Self, String> {
         let guion = cargar_guion(&escena, base)?;
-        let mundo = escena.construir();
-        let actores = Actores::desde_escena(&escena, &mundo);
+        let (mundo, inicio) = escena.construir_con_inicio();
+        let actores = Actores::desde_escena(&escena, &mundo, inicio.map(glam::Vec3::from_array));
         let mut p = Partida {
             escena,
             mundo,

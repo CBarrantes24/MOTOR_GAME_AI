@@ -144,6 +144,16 @@ Ven solo lo que no tapa un muro, oyen disparos y explosiones, no se tiran al vac
 ./target/release/motor-visor ejemplos/guerra.json                    # F para caminar y meterte en la pelea
 ```
 
+Para llenar de gente un mapa que ya tienes (por ejemplo, el de tu `.osm`):
+
+```sh
+./target/release/motor personajes mapas/mi_zona/escena.json            # 40 zombies, 2 pandillas de 8, 25 civiles, 4 policías
+./target/release/motor personajes mapas/mi_zona/escena.json --zombies 100 --radio 200
+./target/release/motor-visor mapas/mi_zona/escena.json
+```
+
+Se reparten por calles y terreno al aire libre (no en techos) a `--radio` metros del punto de inicio. Al bajar un mapa nuevo, `motor mapa descargar ... --personajes` hace lo mismo. En el JSON, un grupo sin `en` se reparte igual.
+
 ![Guerra de combos](docs/guerra.png)
 
 ## Servidor MCP (crear juegos con Claude u otra IA)

@@ -128,7 +128,7 @@ impl App {
         // Guion TypeScript de la escena: se carga y corre `alIniciar` antes de
         // preparar el render, por si construye cosas.
         let mut estructuras = Estructuras::new();
-        let mut actores = Actores::desde_escena(&self.escena, &mundo);
+        let mut actores = Actores::desde_escena(&self.escena, &mundo, inicio.map(Vec3::from_array));
         let mut guion = motor_juego::cargar_guion(&self.escena, &self.base)?;
         if let Some(g) = &mut guion {
             match g.al_iniciar(&mut motor_script::Juego {
