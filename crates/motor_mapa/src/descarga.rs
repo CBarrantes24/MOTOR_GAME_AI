@@ -49,14 +49,29 @@ way[\"aerialway\"]({b});way[\"railway\"]({b});\
 }
 
 /// Descarga OSM y elevación de la zona a `carpeta` y escribe `mapa.json`.
-/// Devuelve un resumen legible. Con `con_osm = false` solo baja el relieve
-/// (útil si Overpass no responde; luego se puede volver a correr con OSM).
-pub fn descargar(carpeta: &Path, zona: Zona, con_osm: bool) -> Result<String, String> {
+/// De dónde salen los datos de OpenStreetMap.
+pub enum FuenteOsm<'a> {
+    /// Consulta a la API Overpass.
+    Overpass,
+    /// Archivo `.osm` (XML) exportado de openstreetmap.org o JOSM.
+    Archivo(&'a Path),
+    /// Ninguna: solo relieve.
+    Ninguna,
+}
+
+/// Devuelve un resumen legible.
+pub fn descargar(carpeta: &Path, zona: Zona, fuente: FuenteOsm) -> Result<String, String> {
     zona.validar()?;
     std::fs::create_dir_all(carpeta.join("dem")).map_err(|e| e.to_string())?;
     let ag = agente();
 
-    let (osm, n_elem) = if con_osm {
+    let (osm, n_elem) = if let FuenteOsm::Archivo(ruta) = fuente {
+        let xml = std::fs::read_to_string(ruta)
+            .map_err(|e| format!("no se pudo leer {}: {e}", ruta.display()))?;
+        let (osm, _) = crate::leer_osm_xml(&xml)?;
+        let n = osm.elements.len();
+        (serde_json::to_string(&osm).map_err(|e| e.to_string())?, n)
+    } else if let FuenteOsm::Overpass = fuente {
         let url = std::env::var("MOTOR_OVERPASS").unwrap_or_else(|_| OVERPASS.to_string());
         let mut resp = ag
             .post(&url)

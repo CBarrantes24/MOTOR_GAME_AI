@@ -12,10 +12,13 @@
 //!                 [--ancho 1280] [--alto 720] [--con-acciones] [--niebla 220]
 //!                                 Dibuja la escena sin ventana y guarda un PNG
 //!                                 (posición en metros, ángulos en grados)
-//!   motor mapa descargar <carpeta> [--zona sur,oeste,norte,este] [--nombre N] [--sin-osm]
+//!   motor mapa descargar <carpeta> [--zona sur,oeste,norte,este] [--nombre N]
+//!                 [--sin-osm | --osm archivo.osm]
 //!                                 Baja una zona real (OpenStreetMap + relieve)
 //!                                 y escribe <carpeta>/escena.json lista para
-//!                                 usar. Sin --zona: Comuna 13, Medellín.
+//!                                 usar. Sin --zona: Comuna 13, Medellín, o la
+//!                                 zona del archivo si se da --osm (exportado de
+//!                                 openstreetmap.org); con --osm solo baja el relieve.
 
 use motor_escena::Escena;
 use motor_voxel::{World, mesh};
@@ -52,13 +55,14 @@ fn main() -> ExitCode {
     }
 }
 
-const AYUDA: &str = "uso: motor <esquema | ejemplo [ciudad] | validar <escena.json> | simular <escena.json> [--sin-malla] | captura <escena.json> <salida.png> [--camara x,y,z,yaw,pitch] [--ancho N] [--alto N] [--con-acciones] [--niebla M] | mapa descargar <carpeta> [--zona sur,oeste,norte,este] [--nombre N] [--sin-osm]>";
+const AYUDA: &str = "uso: motor <esquema | ejemplo [ciudad] | validar <escena.json> | simular <escena.json> [--sin-malla] | captura <escena.json> <salida.png> [--camara x,y,z,yaw,pitch] [--ancho N] [--alto N] [--con-acciones] [--niebla M] | mapa descargar <carpeta> [--zona sur,oeste,norte,este] [--nombre N] [--sin-osm | --osm archivo.osm]>";
 
 fn mapa_descargar(args: &[String]) -> Result<(), String> {
     let carpeta = args
         .get(1)
         .filter(|a| !a.starts_with("--"))
         .ok_or("falta la carpeta de destino, por ejemplo: motor mapa descargar mapas/comuna13")?;
+    let archivo_osm = opcion(args, "--osm");
     let zona = match opcion(args, "--zona") {
         Some(txt) => {
             let v: Vec<f64> = txt
@@ -76,11 +80,29 @@ fn mapa_descargar(args: &[String]) -> Result<(), String> {
                 este: v[3],
             }
         }
-        None => motor_mapa::COMUNA_13,
+        None => match archivo_osm {
+            // Sin --zona, la zona sale de <bounds> del archivo.
+            Some(ruta) => {
+                let xml = std::fs::read_to_string(ruta)
+                    .map_err(|e| format!("no se pudo leer {ruta}: {e}"))?;
+                motor_mapa::leer_osm_xml(&xml)?.1.ok_or(
+                    "el archivo .osm no trae <bounds>; indica la zona con --zona sur,oeste,norte,este",
+                )?
+            }
+            None => motor_mapa::COMUNA_13,
+        },
     };
     let t = Instant::now();
     let dir = std::path::Path::new(carpeta);
-    let resumen = motor_mapa::descargar(dir, zona, !args.iter().any(|a| a == "--sin-osm"))?;
+    let resumen = motor_mapa::descargar(
+        dir,
+        zona,
+        match archivo_osm {
+            Some(r) => motor_mapa::FuenteOsm::Archivo(std::path::Path::new(r)),
+            None if args.iter().any(|a| a == "--sin-osm") => motor_mapa::FuenteOsm::Ninguna,
+            None => motor_mapa::FuenteOsm::Overpass,
+        },
+    )?;
     let mapa = motor_mapa::MapaReal {
         carpeta: carpeta.clone(),
         escala_horizontal: 1.0,

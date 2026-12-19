@@ -2,7 +2,8 @@
 //!
 //! 1. [`descargar`] baja una zona (por coordenadas) a una carpeta:
 //!    - `osm.json`: calles, edificios (con pisos o altura), ríos, parques y
-//!      bosques de OpenStreetMap, vía la API Overpass.
+//!      bosques de OpenStreetMap, vía la API Overpass o desde un archivo
+//!      `.osm` exportado de openstreetmap.org.
 //!    - `dem/z_x_y.png`: elevación del terreno (teselas *Terrarium* de
 //!      Mapzen/AWS, derivadas de SRTM y otras fuentes abiertas).
 //!    - `mapa.json`: la zona y la fuente de los datos.
@@ -15,7 +16,9 @@
 mod construir;
 mod datos;
 mod descarga;
+mod osm_xml;
 
 pub use construir::MapaReal;
 pub use datos::{Elevacion, Osm, Zona};
-pub use descarga::{COMUNA_13, descargar};
+pub use descarga::{COMUNA_13, FuenteOsm, descargar};
+pub use osm_xml::leer_osm_xml;

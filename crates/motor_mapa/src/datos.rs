@@ -45,12 +45,12 @@ impl Zona {
 }
 
 /// Respuesta de Overpass con `out geom`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Osm {
     pub elements: Vec<Elemento>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Elemento {
     #[serde(rename = "type")]
     pub tipo: String,
@@ -63,7 +63,7 @@ pub struct Elemento {
     pub members: Vec<Miembro>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Miembro {
     #[serde(default)]
     pub role: String,
@@ -71,7 +71,7 @@ pub struct Miembro {
     pub geometry: Vec<Punto>,
 }
 
-#[derive(Debug, Deserialize, Clone, Copy)]
+#[derive(Debug, Serialize, Deserialize, Clone, Copy)]
 pub struct Punto {
     pub lat: f64,
     pub lon: f64,

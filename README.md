@@ -43,6 +43,9 @@ cargo test
 # Otra zona: --zona sur,oeste,norte,este (grados; máximo 2,5 km por lado)
 ./target/release/motor mapa descargar mapas/centro --zona 6.2440,-75.5760,6.2520,-75.5660 --nombre "Centro"
 ./target/release/motor-visor mapas/comuna13/escena.json
+# Con un archivo exportado de openstreetmap.org (botón «Exportar»): la zona sale del archivo y solo se baja el relieve
+./target/release/motor mapa descargar mapas/mi_zona --osm ~/Downloads/map.osm
+./target/release/motor-visor mapas/mi_zona/escena.json
 ```
 
 Ejecuta los comandos desde la raíz del repositorio: la escena guarda la ruta de la carpeta tal como la escribiste.
