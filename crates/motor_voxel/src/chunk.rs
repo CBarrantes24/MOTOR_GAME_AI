@@ -52,6 +52,17 @@ impl Chunk {
         old
     }
 
+    /// Rellena una caja local [lo, hi] (inclusive) dentro del chunk.
+    pub fn fill_local(&mut self, lo: IVec3, hi: IVec3, m: Material) {
+        for y in lo.y..=hi.y {
+            for z in lo.z..=hi.z {
+                for x in lo.x..=hi.x {
+                    self.set(IVec3::new(x, y, z), m);
+                }
+            }
+        }
+    }
+
     /// Cantidad de vóxeles sólidos.
     #[inline]
     pub fn solid_count(&self) -> u32 {

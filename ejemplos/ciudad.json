@@ -1,0 +1,19 @@
+{
+  "nombre": "Ciudad del valle",
+  "suelo": {
+    "ancho": 1024,
+    "fondo": 768,
+    "capas_tierra": 0
+  },
+  "elementos": [
+    {
+      "tipo": "ciudad",
+      "semilla": 1987,
+      "ancho": 1024,
+      "fondo": 768,
+      "altura_cerros": 160,
+      "densidad": 0.85
+    }
+  ],
+  "acciones": []
+}

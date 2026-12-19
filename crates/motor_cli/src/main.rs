@@ -3,7 +3,7 @@
 //!
 //! Comandos:
 //!   motor esquema                 JSON Schema del formato de escena
-//!   motor ejemplo                 Escena de ejemplo (barrio en ladera + torre)
+//!   motor ejemplo [ciudad]        Escena de ejemplo (barrio + torre, o ciudad completa)
 //!   motor validar <escena.json>   Valida y explica los errores
 //!   motor simular <escena.json> [--sin-malla]
 //!                                 Construye el mundo, aplica las acciones y
@@ -23,7 +23,10 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let res = match args.first().map(String::as_str) {
         Some("esquema") => imprimir(&schemars::schema_for!(Escena)),
-        Some("ejemplo") => imprimir(&motor_escena::ejemplo()),
+        Some("ejemplo") => match args.get(1).map(String::as_str) {
+            Some("ciudad") => imprimir(&motor_escena::ejemplo_ciudad()),
+            _ => imprimir(&motor_escena::ejemplo()),
+        },
         Some("validar") => leer(args.get(1))
             .and_then(|e| imprimir(&serde_json::json!({ "ok": true, "nombre": e.nombre }))),
         Some("simular") => {
@@ -42,7 +45,7 @@ fn main() -> ExitCode {
     }
 }
 
-const AYUDA: &str = "uso: motor <esquema | ejemplo | validar <escena.json> | simular <escena.json> [--sin-malla] | captura <escena.json> <salida.png> [--camara x,y,z,yaw,pitch] [--ancho N] [--alto N] [--con-acciones]>";
+const AYUDA: &str = "uso: motor <esquema | ejemplo [ciudad] | validar <escena.json> | simular <escena.json> [--sin-malla] | captura <escena.json> <salida.png> [--camara x,y,z,yaw,pitch] [--ancho N] [--alto N] [--con-acciones]>";
 
 fn opcion<'a>(args: &'a [String], nombre: &str) -> Option<&'a str> {
     args.iter()

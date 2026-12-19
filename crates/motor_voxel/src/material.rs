@@ -30,10 +30,14 @@ pub enum Material {
     Madera = 5,
     Vidrio = 6,
     Metal = 7,
+    /// Calles y avenidas.
+    Asfalto = 8,
+    /// Árboles, matorrales y zonas verdes de los cerros.
+    Vegetacion = 9,
 }
 
 impl Material {
-    pub const ALL: [Material; 8] = [
+    pub const ALL: [Material; 10] = [
         Material::Aire,
         Material::RocaBase,
         Material::Tierra,
@@ -42,6 +46,8 @@ impl Material {
         Material::Madera,
         Material::Vidrio,
         Material::Metal,
+        Material::Asfalto,
+        Material::Vegetacion,
     ];
 
     #[inline]
@@ -64,10 +70,11 @@ impl Material {
     pub fn hardness(self) -> u8 {
         match self {
             Material::Aire => 0,
-            Material::Vidrio => 1,
+            Material::Vidrio | Material::Vegetacion => 1,
             Material::Madera => 2,
             Material::Tierra => 3,
             Material::Ladrillo => 4,
+            Material::Asfalto => 5,
             Material::Concreto => 6,
             Material::Metal => 9,
             Material::RocaBase => 255,
@@ -79,6 +86,8 @@ impl Material {
         match self {
             Material::Aire => 0.0,
             Material::Madera => 600.0,
+            Material::Vegetacion => 400.0,
+            Material::Asfalto => 2300.0,
             Material::Tierra => 1500.0,
             Material::Ladrillo => 1900.0,
             Material::Concreto => 2400.0,
@@ -99,6 +108,8 @@ impl Material {
             Material::Madera => [0.55, 0.40, 0.25],
             Material::Vidrio => [0.70, 0.85, 0.95],
             Material::Metal => [0.45, 0.47, 0.50],
+            Material::Asfalto => [0.22, 0.22, 0.23],
+            Material::Vegetacion => [0.25, 0.45, 0.18],
         }
     }
 }

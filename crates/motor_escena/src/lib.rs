@@ -7,6 +7,8 @@
 //!
 //! Todas las medidas están en vóxeles (1 vóxel = 0,25 m).
 
+pub mod ciudad;
+
 use glam::{IVec3, Vec3};
 use motor_voxel::{Explosion, Material, World};
 use schemars::JsonSchema;
@@ -59,6 +61,9 @@ pub enum Elemento {
     Edificio(Edificio),
     /// Barrio en ladera generado a partir de una semilla (determinista).
     Barrio(Barrio),
+    /// Ciudad completa en un valle: río, centro con torres, barrios en las
+    /// laderas y cerros verdes. Ocupa desde (0, 0, 0) hasta (ancho, -, fondo).
+    Ciudad(ciudad::Ciudad),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -211,6 +216,24 @@ impl Escena {
                         ));
                     }
                 }
+                Elemento::Ciudad(c) => {
+                    if c.ancho < 256 || c.fondo < 128 || c.ancho > MAX_LADO || c.fondo > MAX_LADO {
+                        e.push(format!("elementos[{i}] (ciudad): ancho entre 256 y {MAX_LADO}, fondo entre 128 y {MAX_LADO}"));
+                    }
+                    if c.ancho > self.suelo.ancho || c.fondo > self.suelo.fondo {
+                        e.push(format!("elementos[{i}] (ciudad): no cabe en el suelo; usa suelo.ancho >= {} y suelo.fondo >= {}", c.ancho, c.fondo));
+                    }
+                    if !(0.0..=1.0).contains(&c.densidad) {
+                        e.push(format!(
+                            "elementos[{i}] (ciudad): densidad debe estar entre 0 y 1"
+                        ));
+                    }
+                    if c.altura_cerros > 400 {
+                        e.push(format!(
+                            "elementos[{i}] (ciudad): altura_cerros máxima 400 (100 m)"
+                        ));
+                    }
+                }
                 Elemento::Caja { min, max, .. } => {
                     let size = (IVec3::from_array(*max) - IVec3::from_array(*min)).abs();
                     if size.max_element() as u32 > MAX_LADO {
@@ -232,6 +255,15 @@ impl Escena {
         e
     }
 
+    /// Punto de inicio del jugador en vóxeles, si la escena lo define
+    /// (una ciudad pone uno en una calle del centro).
+    pub fn inicio(&self) -> Option<[f32; 3]> {
+        self.elementos.iter().find_map(|e| match e {
+            Elemento::Ciudad(c) => Some(c.punto_inicio()),
+            _ => None,
+        })
+    }
+
     /// Construye el mundo de vóxeles (sin aplicar acciones).
     pub fn construir(&self) -> World {
         let mut w = World::new();
@@ -251,13 +283,14 @@ impl Escena {
                 }
                 Elemento::Edificio(b) => construir_edificio(&mut w, b),
                 Elemento::Barrio(b) => construir_barrio(&mut w, b),
+                Elemento::Ciudad(c) => c.construir(&mut w),
             }
         }
         w
     }
 }
 
-fn construir_edificio(w: &mut World, b: &Edificio) {
+pub(crate) fn construir_edificio(w: &mut World, b: &Edificio) {
     let o = IVec3::from_array(b.origen);
     let (ax, fz, h) = (b.ancho as i32 - 1, b.fondo as i32 - 1, b.altura_piso as i32);
     for piso in 0..b.pisos as i32 {
@@ -397,6 +430,26 @@ fn construir_barrio(w: &mut World, b: &Barrio) {
             };
             construir_edificio(w, &casa);
         }
+    }
+}
+
+/// Escena de ejemplo: ciudad en un valle de 256 m x 192 m.
+pub fn ejemplo_ciudad() -> Escena {
+    Escena {
+        nombre: "Ciudad del valle".into(),
+        suelo: Suelo {
+            ancho: 1024,
+            fondo: 768,
+            capas_tierra: 0,
+        },
+        elementos: vec![Elemento::Ciudad(ciudad::Ciudad {
+            semilla: 1987,
+            ancho: 1024,
+            fondo: 768,
+            altura_cerros: 160,
+            densidad: 0.85,
+        })],
+        acciones: vec![],
     }
 }
 

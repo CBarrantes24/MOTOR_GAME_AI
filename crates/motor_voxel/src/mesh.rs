@@ -29,44 +29,103 @@ const FACES: [(IVec3, [[i32; 3]; 4]); 6] = [
     (IVec3::NEG_Z, [[0, 0, 0], [0, 1, 0], [1, 1, 0], [1, 0, 0]]),
 ];
 
-/// Genera la malla del chunk `key`. Consulta el mundo para las caras del borde.
+/// ¿Se ve la cara de un vóxel `m` que da contra `neighbor`?
+#[inline]
+fn face_visible(m: Material, neighbor: Material) -> bool {
+    if !neighbor.is_solid() {
+        return true;
+    }
+    // A través del vidrio se ven las caras de lo que hay detrás, pero no
+    // las caras internas entre dos vóxeles de vidrio.
+    neighbor == Material::Vidrio && m != Material::Vidrio
+}
+
+/// Genera la malla del chunk `key` con mallado *greedy*: une en un solo
+/// rectángulo las caras contiguas del mismo material y orientación, lo que
+/// reduce mucho los triángulos en paredes, techos y terreno.
 pub fn mesh_chunk(world: &World, key: IVec3) -> ChunkMesh {
     let mut mesh = ChunkMesh::default();
     let Some(chunk) = world.chunk(key) else {
         return mesh;
     };
     let base = key * CHUNK_SIZE;
+    let n = CHUNK_SIZE as usize;
+    let mut mask = vec![0u8; n * n];
 
-    for y in 0..CHUNK_SIZE {
-        for z in 0..CHUNK_SIZE {
-            for x in 0..CHUNK_SIZE {
-                let local = IVec3::new(x, y, z);
-                let m = chunk.get(local);
-                if !m.is_solid() {
-                    continue;
+    for (normal, corners) in FACES {
+        // Eje de la normal y los dos ejes del plano de la cara.
+        let axis = if normal.x != 0 {
+            0
+        } else if normal.y != 0 {
+            1
+        } else {
+            2
+        };
+        let (ua, va) = ((axis + 1) % 3, (axis + 2) % 3);
+        for slice in 0..CHUNK_SIZE {
+            // 1) Máscara de caras visibles en esta capa.
+            for v in 0..CHUNK_SIZE {
+                for u in 0..CHUNK_SIZE {
+                    let mut local = IVec3::ZERO;
+                    local[axis] = slice;
+                    local[ua] = u;
+                    local[va] = v;
+                    let m = chunk.get(local);
+                    let mut visible = 0u8;
+                    if m.is_solid() {
+                        let nb = local + normal;
+                        let inside =
+                            nb.cmpge(IVec3::ZERO).all() && nb.cmplt(IVec3::splat(CHUNK_SIZE)).all();
+                        let neighbor = if inside {
+                            chunk.get(nb)
+                        } else {
+                            world.get(base + nb)
+                        };
+                        if face_visible(m, neighbor) {
+                            visible = m as u8;
+                        }
+                    }
+                    mask[v as usize * n + u as usize] = visible;
                 }
-                let p = base + local;
-                for (normal, corners) in FACES {
-                    let n = local + normal;
-                    let inside =
-                        n.cmpge(IVec3::ZERO).all() && n.cmplt(IVec3::splat(CHUNK_SIZE)).all();
-                    let neighbor = if inside {
-                        chunk.get(n)
-                    } else {
-                        world.get(p + normal)
-                    };
-                    if neighbor.is_solid() && neighbor != Material::Vidrio {
+            }
+            // 2) Unir rectángulos del mismo material.
+            for v in 0..n {
+                let mut u = 0;
+                while u < n {
+                    let m = mask[v * n + u];
+                    if m == 0 {
+                        u += 1;
                         continue;
                     }
-                    if neighbor == m {
-                        continue; // vidrio junto a vidrio: sin cara interna
+                    let mut w = 1;
+                    while u + w < n && mask[v * n + u + w] == m {
+                        w += 1;
                     }
+                    let mut h = 1;
+                    'grow: while v + h < n {
+                        for k in 0..w {
+                            if mask[(v + h) * n + u + k] != m {
+                                break 'grow;
+                            }
+                        }
+                        h += 1;
+                    }
+                    for dv in 0..h {
+                        for k in 0..w {
+                            mask[(v + dv) * n + u + k] = 0;
+                        }
+                    }
+                    // 3) Emitir el rectángulo.
+                    let material = Material::from_u8(m);
                     let start = mesh.positions.len() as u32;
                     for c in corners {
-                        let v = (p + IVec3::from_array(c)).as_vec3() * VOXEL_SIZE;
-                        mesh.positions.push(v.to_array());
+                        let mut p = base;
+                        p[axis] += slice + c[axis];
+                        p[ua] += u as i32 + c[ua] * w as i32;
+                        p[va] += v as i32 + c[va] * h as i32;
+                        mesh.positions.push((p.as_vec3() * VOXEL_SIZE).to_array());
                         mesh.normals.push(normal.as_vec3().to_array());
-                        mesh.colors.push(m.color());
+                        mesh.colors.push(material.color());
                     }
                     mesh.indices.extend_from_slice(&[
                         start,
@@ -76,6 +135,7 @@ pub fn mesh_chunk(world: &World, key: IVec3) -> ChunkMesh {
                         start + 2,
                         start + 3,
                     ]);
+                    u += w;
                 }
             }
         }
@@ -122,6 +182,15 @@ mod tests {
         let mut w = World::new();
         w.set(IVec3::new(3, 3, 3), Material::Ladrillo);
         let m = mesh_chunk(&w, IVec3::ZERO);
+        assert_eq!(m.triangle_count(), 12);
+    }
+
+    #[test]
+    fn greedy_merges_a_wall_into_few_quads() {
+        let mut w = World::new();
+        w.fill_box(IVec3::ZERO, IVec3::new(15, 15, 0), Material::Ladrillo);
+        let m = mesh_chunk(&w, IVec3::ZERO);
+        // Una pared plana: 6 rectángulos (uno por cara), 12 triángulos.
         assert_eq!(m.triangle_count(), 12);
     }
 

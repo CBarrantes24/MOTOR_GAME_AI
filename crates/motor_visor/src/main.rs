@@ -1,19 +1,26 @@
 //! Visor del motor: abre una ventana, recorre la escena y destruye en vivo.
 //!
-//! Uso: `motor-visor [escena.json]` (sin argumento carga la escena de ejemplo).
+//! Uso: `motor-visor [escena.json] [--demo]` (sin escena carga el barrio de
+//! ejemplo). Con `--demo`, al segundo de abrir ejecuta las acciones de la
+//! escena (o una carga de demolición al centro de la pantalla si no tiene):
+//! sirve para pruebas automáticas.
 //!
 //! Controles:
 //!   Clic en la ventana   capturar el ratón (Esc lo suelta)
 //!   Ratón                mirar
-//!   W A S D              moverse      Espacio / Shift   subir / bajar
-//!   Ctrl                 ir rápido
+//!   W A S D              moverse
+//!   Espacio              saltar (caminando) / subir (volando)
+//!   Shift                correr (caminando) / bajar (volando)
+//!   F                    alternar caminar / volar
 //!   Clic izquierdo       disparar el arma actual
 //!   1 / 2 / 3            disparo / granada / carga de demolición
 
-use glam::{IVec3, Vec3};
+use glam::{Mat4, Vec2, Vec3};
 use motor_escena::Escena;
+use motor_fisica::{Escombros, Evento, Intencion, Personaje};
 use motor_render::{Camera, GpuMesh, Renderer};
-use motor_voxel::{Debris, Explosion, VOXEL_SIZE, World, mesh};
+use motor_voxel::{Explosion, VOXEL_SIZE, World, mesh};
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
@@ -30,15 +37,6 @@ const ARMAS: [(&str, f32, u8); 3] = [
     ("carga de demolición", 9.0, 9),
 ];
 
-/// Escombro que está cayendo (se anima y luego se asienta en el mundo).
-struct Cayendo {
-    debris: Debris,
-    malla: Option<GpuMesh>,
-    objetivo_m: f32,
-    caido_m: f32,
-    velocidad: f32,
-}
-
 struct Estado {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
@@ -49,14 +47,22 @@ struct Estado {
     teclas: HashSet<KeyCode>,
     capturado: bool,
     arma: usize,
-    cayendo: Vec<Cayendo>,
+    personaje: Personaje,
+    caminando: bool,
+    saltar: bool,
+    acumulado: f32,
+    escombros: Escombros,
+    mallas_escombros: HashMap<u64, GpuMesh>,
     ultimo: Instant,
     fps_t: Instant,
     fps_frames: u32,
+    demo: Option<Instant>,
+    acciones_demo: Vec<Explosion>,
 }
 
 struct App {
     escena: Escena,
+    demo: bool,
     estado: Option<Estado>,
 }
 
@@ -118,7 +124,15 @@ impl App {
             * 0.5;
         let pos = Vec3::new(-6.0, 22.0, -6.0);
         let d = centro - pos;
-        let camara = Camera::new(pos, d.x.atan2(d.z), -0.35);
+        let mut camara = Camera::new(pos, d.x.atan2(d.z), -0.35);
+        let (personaje, caminando) = match self.escena.inicio() {
+            Some(p) => {
+                camara.pitch = 0.0;
+                camara.yaw = 0.0;
+                (Personaje::new(Vec3::from_array(p)), true)
+            }
+            None => (Personaje::new(pos / VOXEL_SIZE), false),
+        };
         Ok(Estado {
             window,
             surface,
@@ -129,10 +143,22 @@ impl App {
             teclas: HashSet::new(),
             capturado: false,
             arma: 1,
-            cayendo: Vec::new(),
+            personaje,
+            caminando,
+            saltar: false,
+            acumulado: 0.0,
+            escombros: Escombros::new(),
+            mallas_escombros: HashMap::new(),
             ultimo: Instant::now(),
             fps_t: Instant::now(),
             fps_frames: 0,
+            demo: self.demo.then(Instant::now),
+            acciones_demo: self
+                .escena
+                .acciones
+                .iter()
+                .map(|a| a.to_explosion())
+                .collect(),
         })
     }
 }
@@ -140,17 +166,17 @@ impl App {
 impl Estado {
     fn capturar(&mut self, si: bool) {
         if si {
-            let ok = self.window.set_cursor_grab(CursorGrabMode::Locked).is_ok()
-                || self
-                    .window
-                    .set_cursor_grab(CursorGrabMode::Confined)
-                    .is_ok();
-            self.capturado = ok;
+            // Si el sistema no deja bloquear el cursor (algunos escritorios),
+            // se sigue igual: el giro usa el movimiento crudo del ratón.
+            let _ = self
+                .window
+                .set_cursor_grab(CursorGrabMode::Locked)
+                .or_else(|_| self.window.set_cursor_grab(CursorGrabMode::Confined));
         } else {
             let _ = self.window.set_cursor_grab(CursorGrabMode::None);
-            self.capturado = false;
         }
-        self.window.set_cursor_visible(!self.capturado);
+        self.capturado = si;
+        self.window.set_cursor_visible(!si);
     }
 
     fn disparar(&mut self) {
@@ -158,45 +184,43 @@ impl Estado {
         let Some((hit, _)) = self.mundo.raycast(origen, self.camara.forward(), 1200.0) else {
             return;
         };
-        let (_, radio, potencia) = ARMAS[self.arma];
+        let (nombre, radio, potencia) = ARMAS[self.arma];
+        self.explotar(
+            nombre,
+            Explosion {
+                center: hit.as_vec3() + Vec3::splat(0.5),
+                radius: radio,
+                power: potencia,
+            },
+        );
+    }
+
+    fn explotar(&mut self, nombre: &str, e: Explosion) {
         let t = Instant::now();
-        let r = self.mundo.explode(Explosion {
-            center: hit.as_vec3() + Vec3::splat(0.5),
-            radius: radio,
-            power: potencia,
-        });
-        for k in &r.dirty_chunks {
-            self.renderer.sync_chunk(&self.mundo, *k);
-        }
+        let centro = e.center;
+        let r = self.mundo.explode(e);
+        self.renderer.sync_chunks(&self.mundo, &r.dirty_chunks);
+        self.escombros.mundo_cambio(&self.mundo, &r.dirty_chunks);
+        let sueltos = r.debris.len();
         for d in r.debris {
-            let objetivo = self.mundo.drop_distance(&d, 4096) as f32 * VOXEL_SIZE;
-            let malla = self
-                .renderer
-                .create_mesh(&mesh::mesh_voxels(&d.voxels, IVec3::ZERO), Vec3::ZERO);
-            self.cayendo.push(Cayendo {
-                debris: d,
-                malla,
-                objetivo_m: objetivo,
-                caido_m: 0.0,
-                velocidad: 0.0,
-            });
+            let malla = mesh::mesh_voxels(&d.voxels, d.min);
+            let min = d.min;
+            let id = self.escombros.agregar(&self.mundo, d, Some(centro));
+            let inicial = Mat4::from_translation(min.as_vec3() * VOXEL_SIZE);
+            if let Some(g) = self.renderer.create_mesh(&malla, inicial) {
+                self.mallas_escombros.insert(id, g);
+            }
         }
         println!(
             "{}: {} vóxeles destruidos, {} escombros sueltos ({:.2} ms)",
-            ARMAS[self.arma].0,
+            nombre,
             r.destroyed.len(),
-            self.cayendo.len(),
+            sueltos,
             t.elapsed().as_secs_f64() * 1000.0
         );
     }
 
     fn actualizar(&mut self, dt: f32) {
-        let rapido = if self.teclas.contains(&KeyCode::ControlLeft) {
-            4.0
-        } else {
-            1.0
-        };
-        let v = 12.0 * rapido * dt;
         let (f, r) = (self.camara.forward(), self.camara.right());
         let plano = Vec3::new(f.x, 0.0, f.z).normalize_or_zero();
         let mut mov = Vec3::ZERO;
@@ -212,31 +236,68 @@ impl Estado {
         if self.teclas.contains(&KeyCode::KeyA) {
             mov -= r
         }
-        if self.teclas.contains(&KeyCode::Space) {
-            mov += Vec3::Y
+        if let Some(t) = self.demo
+            && t.elapsed().as_secs_f32() > 1.0
+        {
+            self.demo = None;
+            // Ejecutar las acciones de la escena, o una carga al centro de la pantalla.
+            if self.acciones_demo.is_empty() {
+                self.arma = 2;
+                self.disparar();
+            }
+            for e in std::mem::take(&mut self.acciones_demo) {
+                let d = e.center * VOXEL_SIZE - self.camara.position;
+                self.camara.yaw = d.x.atan2(d.z);
+                self.camara.pitch = (d.y / Vec2::new(d.x, d.z).length()).atan();
+                self.explotar("acción de la escena", e);
+            }
         }
-        if self.teclas.contains(&KeyCode::ShiftLeft) {
-            mov -= Vec3::Y
-        }
-        self.camara.position += mov.normalize_or_zero() * v;
-
-        // Escombros: caen con gravedad y al llegar se asientan en el mundo.
-        let mut i = 0;
-        while i < self.cayendo.len() {
-            let c = &mut self.cayendo[i];
-            c.velocidad += 9.8 * dt;
-            c.caido_m = (c.caido_m + c.velocidad * dt).min(c.objetivo_m);
-            if c.caido_m >= c.objetivo_m {
-                let c = self.cayendo.swap_remove(i);
-                let (_, sucios) = self.mundo.settle_debris(&c.debris);
-                for k in sucios {
-                    self.renderer.sync_chunk(&self.mundo, k);
-                }
+        let shift = self.teclas.contains(&KeyCode::ShiftLeft);
+        if self.caminando {
+            // Física del personaje a paso fijo (120 Hz).
+            self.acumulado = (self.acumulado + dt).min(0.1);
+            let paso = 1.0 / 120.0;
+            while self.acumulado >= paso {
+                let i = Intencion {
+                    mover: Vec2::new(mov.x, mov.z),
+                    saltar: self.saltar,
+                    correr: shift,
+                };
+                self.personaje.paso(&self.mundo, i, paso);
+                self.saltar = false;
+                self.acumulado -= paso;
+            }
+            self.camara.position = self.personaje.ojos() * VOXEL_SIZE;
+        } else {
+            if self.teclas.contains(&KeyCode::Space) {
+                mov += Vec3::Y
+            }
+            if shift {
+                mov -= Vec3::Y
+            }
+            let rapido = if self.teclas.contains(&KeyCode::ControlLeft) {
+                4.0
             } else {
-                if let Some(m) = &c.malla {
-                    self.renderer.set_offset(m, Vec3::new(0.0, -c.caido_m, 0.0));
+                1.0
+            };
+            self.camara.position += mov.normalize_or_zero() * 12.0 * rapido * dt;
+        }
+
+        // Escombros: simular, mover sus mallas y pegar al mundo los que se detienen.
+        for ev in self.escombros.paso(&mut self.mundo, dt) {
+            match ev {
+                Evento::Asentado { id, chunks, .. } => {
+                    self.mallas_escombros.remove(&id);
+                    self.renderer.sync_chunks(&self.mundo, &chunks);
                 }
-                i += 1;
+                Evento::Perdido { id } => {
+                    self.mallas_escombros.remove(&id);
+                }
+            }
+        }
+        for (id, malla) in &self.mallas_escombros {
+            if let Some(m) = self.escombros.transformacion_metros(*id) {
+                self.renderer.set_transform(malla, m);
             }
         }
     }
@@ -251,11 +312,7 @@ impl Estado {
             }
         };
         let view = frame.texture.create_view(&Default::default());
-        let extra: Vec<&GpuMesh> = self
-            .cayendo
-            .iter()
-            .filter_map(|c| c.malla.as_ref())
-            .collect();
+        let extra: Vec<&GpuMesh> = self.mallas_escombros.values().collect();
         self.renderer.render(
             &view,
             self.config.width,
@@ -270,10 +327,12 @@ impl Estado {
         let t = self.fps_t.elapsed().as_secs_f32();
         if t >= 0.5 {
             self.window.set_title(&format!(
-                "Motor: {:.0} FPS | {} triángulos | arma: {} (1/2/3) | clic para capturar el ratón, Esc para soltarlo",
+                "Motor: {:.0} FPS | {} triángulos | {} escombros | arma: {} (1/2/3) | {} (F) | Esc suelta el ratón",
                 self.fps_frames as f32 / t,
                 self.renderer.triangle_count(),
-                ARMAS[self.arma].0
+                self.escombros.activos(),
+                ARMAS[self.arma].0,
+                if self.caminando { "caminando" } else { "volando" }
             ));
             self.fps_t = Instant::now();
             self.fps_frames = 0;
@@ -318,6 +377,16 @@ impl ApplicationHandler for App {
                                 KeyCode::Digit1 => s.arma = 0,
                                 KeyCode::Digit2 => s.arma = 1,
                                 KeyCode::Digit3 => s.arma = 2,
+                                KeyCode::Space if !event.repeat => s.saltar = true,
+                                KeyCode::KeyF if !event.repeat => {
+                                    s.caminando = !s.caminando;
+                                    if s.caminando {
+                                        let ojos = s.personaje.ojos() - s.personaje.posicion;
+                                        s.personaje.posicion =
+                                            s.camara.position / VOXEL_SIZE - ojos;
+                                        s.personaje.velocidad = Vec3::ZERO;
+                                    }
+                                }
                                 _ => {}
                             }
                             s.teclas.insert(code);
@@ -369,7 +438,9 @@ impl ApplicationHandler for App {
 }
 
 fn main() {
-    let escena = match std::env::args().nth(1) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let demo = args.iter().any(|a| a == "--demo");
+    let escena = match args.iter().find(|a| !a.starts_with("--")).cloned() {
         Some(ruta) => match std::fs::read_to_string(&ruta)
             .map_err(|e| e.to_string())
             .and_then(|t| Escena::from_json(&t))
@@ -386,6 +457,7 @@ fn main() {
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = App {
         escena,
+        demo,
         estado: None,
     };
     if let Err(e) = event_loop.run_app(&mut app) {

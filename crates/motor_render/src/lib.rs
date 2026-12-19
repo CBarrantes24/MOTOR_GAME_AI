@@ -50,8 +50,13 @@ impl Camera {
     }
 
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
-        let view = Mat4::look_to_rh(self.position, self.forward(), Vec3::Y);
-        let proj = Mat4::perspective_rh(self.fov_y, aspect.max(0.01), 0.05, 2000.0);
+        let view = glam::camera::rh::view::look_to_mat4(self.position, self.forward(), Vec3::Y);
+        let proj = glam::camera::rh::proj::directx::perspective(
+            self.fov_y,
+            aspect.max(0.01),
+            0.05,
+            2000.0,
+        );
         proj * view
     }
 
@@ -103,7 +108,7 @@ struct Globals {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Model {
-    offset: [f32; 4],
+    m: [[f32; 4]; 4],
 }
 
 /// Malla subida a la GPU con su propia transformación (desplazamiento).
@@ -229,8 +234,8 @@ impl Renderer {
         }
     }
 
-    /// Sube una malla a la GPU con un desplazamiento inicial (metros).
-    pub fn create_mesh(&self, mesh: &ChunkMesh, offset: Vec3) -> Option<GpuMesh> {
+    /// Sube una malla a la GPU con una transformación inicial (en metros).
+    pub fn create_mesh(&self, mesh: &ChunkMesh, transform: Mat4) -> Option<GpuMesh> {
         if mesh.indices.is_empty() {
             return None;
         }
@@ -260,7 +265,7 @@ impl Renderer {
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("model"),
                 contents: bytemuck::bytes_of(&Model {
-                    offset: offset.extend(0.0).to_array(),
+                    m: transform.to_cols_array_2d(),
                 }),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             });
@@ -281,13 +286,13 @@ impl Renderer {
         })
     }
 
-    /// Mueve una malla (metros).
-    pub fn set_offset(&self, mesh: &GpuMesh, offset: Vec3) {
+    /// Mueve o gira una malla (transformación en metros).
+    pub fn set_transform(&self, mesh: &GpuMesh, transform: Mat4) {
         self.queue.write_buffer(
             &mesh.model,
             0,
             bytemuck::bytes_of(&Model {
-                offset: offset.extend(0.0).to_array(),
+                m: transform.to_cols_array_2d(),
             }),
         );
     }
@@ -295,7 +300,7 @@ impl Renderer {
     /// Vuelve a mallar un chunk tras un cambio (o lo quita si quedó vacío).
     pub fn sync_chunk(&mut self, world: &World, key: IVec3) {
         let mesh = motor_voxel::mesh::mesh_chunk(world, key);
-        match self.create_mesh(&mesh, Vec3::ZERO) {
+        match self.create_mesh(&mesh, Mat4::IDENTITY) {
             Some(m) => {
                 self.chunks.insert(key, m);
             }
@@ -305,11 +310,38 @@ impl Renderer {
         }
     }
 
-    /// Malla todos los chunks del mundo.
+    /// Malla todos los chunks del mundo, en paralelo en todos los núcleos.
     pub fn sync_all(&mut self, world: &World) {
+        use rayon::prelude::*;
         self.chunks.clear();
-        for key in world.chunk_keys() {
-            self.sync_chunk(world, key);
+        let meshes: Vec<(IVec3, ChunkMesh)> = world
+            .chunk_keys()
+            .into_par_iter()
+            .map(|k| (k, motor_voxel::mesh::mesh_chunk(world, k)))
+            .collect();
+        for (k, m) in meshes {
+            if let Some(g) = self.create_mesh(&m, Mat4::IDENTITY) {
+                self.chunks.insert(k, g);
+            }
+        }
+    }
+
+    /// Vuelve a mallar varios chunks en paralelo.
+    pub fn sync_chunks(&mut self, world: &World, keys: &[IVec3]) {
+        use rayon::prelude::*;
+        let meshes: Vec<(IVec3, ChunkMesh)> = keys
+            .par_iter()
+            .map(|k| (*k, motor_voxel::mesh::mesh_chunk(world, *k)))
+            .collect();
+        for (k, m) in meshes {
+            match self.create_mesh(&m, Mat4::IDENTITY) {
+                Some(g) => {
+                    self.chunks.insert(k, g);
+                }
+                None => {
+                    self.chunks.remove(&k);
+                }
+            }
         }
     }
 

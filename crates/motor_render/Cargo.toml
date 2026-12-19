@@ -13,3 +13,4 @@ wgpu.workspace = true
 pollster.workspace = true
 bytemuck.workspace = true
 png.workspace = true
+rayon.workspace = true

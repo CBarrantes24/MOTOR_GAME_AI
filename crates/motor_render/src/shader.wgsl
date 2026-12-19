@@ -12,7 +12,7 @@ struct Globals {
 @group(0) @binding(0) var<uniform> g: Globals;
 
 struct Model {
-    offset: vec4<f32>,
+    m: mat4x4<f32>,
 };
 @group(1) @binding(0) var<uniform> model: Model;
 
@@ -27,10 +27,10 @@ struct VOut {
 @vertex
 fn vs(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) color: vec3<f32>) -> VOut {
     var o: VOut;
-    let world = pos + model.offset.xyz;
+    let world = (model.m * vec4<f32>(pos, 1.0)).xyz;
     o.clip = g.view_proj * vec4<f32>(world, 1.0);
     o.world = world;
-    o.normal = normal;
+    o.normal = (model.m * vec4<f32>(normal, 0.0)).xyz;
     o.color = color;
     o.local = pos;
     return o;

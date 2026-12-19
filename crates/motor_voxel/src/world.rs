@@ -94,13 +94,27 @@ impl World {
         }
     }
 
-    /// Rellena la caja [min, max] (inclusive) con un material.
+    /// Rellena la caja [min, max] (inclusive) con un material. Recorre chunk a
+    /// chunk, así rellenar terreno grande es rápido.
     pub fn fill_box(&mut self, min: IVec3, max: IVec3, m: Material) {
         let (lo, hi) = (min.min(max), min.max(max));
-        for y in lo.y..=hi.y {
-            for z in lo.z..=hi.z {
-                for x in lo.x..=hi.x {
-                    self.set(IVec3::new(x, y, z), m);
+        let (c0, _) = split(lo);
+        let (c1, _) = split(hi);
+        for cy in c0.y..=c1.y {
+            for cz in c0.z..=c1.z {
+                for cx in c0.x..=c1.x {
+                    let key = IVec3::new(cx, cy, cz);
+                    let base = key * CHUNK_SIZE;
+                    let l = (lo - base).max(IVec3::ZERO);
+                    let h = (hi - base).min(IVec3::splat(CHUNK_SIZE - 1));
+                    if m.is_solid() {
+                        self.chunks.entry(key).or_default().fill_local(l, h, m);
+                    } else if let Some(ch) = self.chunks.get_mut(&key) {
+                        ch.fill_local(l, h, m);
+                        if ch.is_empty() {
+                            self.chunks.remove(&key);
+                        }
+                    }
                 }
             }
         }

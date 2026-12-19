@@ -1,0 +1,11 @@
+[package]
+name = "motor_fisica"
+description = "Física del motor: personaje contra vóxeles y escombros como cuerpos rígidos."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+motor_voxel.workspace = true
+glam.workspace = true
+rapier3d.workspace = true
