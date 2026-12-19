@@ -1,17 +1,17 @@
 {
   "nombre": "Ciudad del valle",
   "suelo": {
-    "ancho": 1024,
-    "fondo": 768,
-    "capas_tierra": 0
+    "ancho": 256.0,
+    "fondo": 192.0,
+    "tierra": 0.0
   },
   "elementos": [
     {
       "tipo": "ciudad",
       "semilla": 1987,
-      "ancho": 1024,
-      "fondo": 768,
-      "altura_cerros": 160,
+      "ancho": 256.0,
+      "fondo": 192.0,
+      "altura_cerros": 40.0,
       "densidad": 0.85
     }
   ],

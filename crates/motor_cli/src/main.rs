@@ -80,7 +80,7 @@ fn rendimiento(args: &[String]) -> Result<(), String> {
     let memoria_mb = (mundo.memory_bytes() as f64 / 1048576.0).round();
     let s = motor_voxel::VOXEL_SIZE;
     let ojo = match inicio {
-        Some(p) => glam::Vec3::new(p[0] * s, (p[1] + 6.4) * s, p[2] * s),
+        Some(p) => glam::Vec3::new(p[0] * s, p[1] * s + 1.6, p[2] * s),
         None => camara_por_defecto(&escena).position,
     };
     let camaras: Vec<motor_render::Camera> = [0.0f32, 90.0, 180.0, 270.0]
@@ -189,7 +189,11 @@ fn mapa_descargar(args: &[String]) -> Result<(), String> {
     });
     let escena = serde_json::json!({
         "nombre": nombre,
-        "suelo": { "ancho": ancho, "fondo": fondo, "capas_tierra": 0 },
+        "suelo": {
+            "ancho": (ancho as f32 * motor_voxel::VOXEL_SIZE).ceil(),
+            "fondo": (fondo as f32 * motor_voxel::VOXEL_SIZE).ceil(),
+            "tierra": 0
+        },
         "elementos": [ { "tipo": "mapa_real", "carpeta": carpeta } ],
         "acciones": []
     });
@@ -204,8 +208,8 @@ fn mapa_descargar(args: &[String]) -> Result<(), String> {
         "escena": ruta,
         "resumen": resumen,
         "tamano_voxeles": [ancho, fondo],
-        "aviso": (ancho.max(fondo) > 4096).then_some(
-            "mapa grande (más de 1 km): necesita unos 1,5 GB de RAM; si el visor va lento, pon \"escala_horizontal\": 2 en escena.json"
+        "aviso": (ancho.max(fondo) > 8192).then_some(
+            "mapa grande: si falta memoria, pon \"escala_horizontal\": 2 en escena.json"
         ),
         "tiempo_ms": ms(t),
         "atribucion": "Datos © colaboradores de OpenStreetMap (ODbL); relieve: Mapzen Terrain Tiles (AWS Open Data)",
@@ -221,12 +225,7 @@ fn opcion<'a>(args: &'a [String], nombre: &str) -> Option<&'a str> {
 
 /// Cámara por defecto: en una esquina del mapa, mirando hacia el centro.
 fn camara_por_defecto(e: &Escena) -> motor_render::Camera {
-    let s = motor_voxel::VOXEL_SIZE;
-    let centro = glam::Vec3::new(
-        e.suelo.ancho as f32 * s * 0.5,
-        0.0,
-        e.suelo.fondo as f32 * s * 0.5,
-    );
+    let centro = glam::Vec3::new(e.suelo.ancho * 0.5, 0.0, e.suelo.fondo * 0.5);
     let pos = glam::Vec3::new(-6.0, 22.0, -6.0);
     let d = centro - pos;
     let yaw = d.x.atan2(d.z);

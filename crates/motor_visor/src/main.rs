@@ -30,11 +30,11 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
-/// Armas: nombre, radio en vóxeles y potencia.
+/// Armas: nombre, radio en metros y potencia.
 const ARMAS: [(&str, f32, u8); 3] = [
-    ("disparo", 1.2, 4),
-    ("granada", 4.0, 6),
-    ("carga de demolición", 9.0, 9),
+    ("disparo", 0.3, 4),
+    ("granada", 1.0, 6),
+    ("carga de demolición", 2.25, 9),
 ];
 
 struct Estado {
@@ -121,12 +121,7 @@ impl App {
             t.elapsed().as_secs_f64() * 1000.0,
             adapter.get_info().name
         );
-        let centro = Vec3::new(
-            self.escena.suelo.ancho as f32,
-            0.0,
-            self.escena.suelo.fondo as f32,
-        ) * VOXEL_SIZE
-            * 0.5;
+        let centro = Vec3::new(self.escena.suelo.ancho, 0.0, self.escena.suelo.fondo) * 0.5;
         let pos = Vec3::new(-6.0, 22.0, -6.0);
         let d = centro - pos;
         let mut camara = Camera::new(pos, d.x.atan2(d.z), -0.35);
@@ -186,7 +181,10 @@ impl Estado {
 
     fn disparar(&mut self) {
         let origen = self.camara.voxel_position();
-        let Some((hit, _)) = self.mundo.raycast(origen, self.camara.forward(), 1200.0) else {
+        let Some((hit, _)) = self
+            .mundo
+            .raycast(origen, self.camara.forward(), 300.0 / VOXEL_SIZE)
+        else {
             return;
         };
         let (nombre, radio, potencia) = ARMAS[self.arma];
@@ -194,7 +192,7 @@ impl Estado {
             nombre,
             Explosion {
                 center: hit.as_vec3() + Vec3::splat(0.5),
-                radius: radio,
+                radius: radio / VOXEL_SIZE,
                 power: potencia,
             },
         );

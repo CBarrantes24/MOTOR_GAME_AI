@@ -17,6 +17,9 @@ use std::collections::HashMap;
 const DT: f32 = 1.0 / 60.0;
 /// Segundos máximos de vida antes de asentar a la fuerza.
 const VIDA_MAX: f32 = 12.0;
+/// Las velocidades de abajo se ajustaron con vóxeles de 25 cm; esto las
+/// mantiene iguales en metros con otro tamaño de vóxel.
+const E: f32 = 0.25 / VOXEL_SIZE;
 
 /// Un escombro en movimiento.
 pub struct Cuerpo {
@@ -160,8 +163,9 @@ impl Escombros {
         if let Some(c) = empuje {
             let d = debris.center_of_mass - c;
             let dist = d.length().max(1.0);
-            linvel = d / dist * (40.0 / (1.0 + volumen.sqrt() * 0.05)).min(30.0);
-            linvel.y = linvel.y.max(2.0);
+            let vol25 = volumen / (E * E * E);
+            linvel = d / dist * (40.0 / (1.0 + vol25.sqrt() * 0.05)).min(30.0) * E;
+            linvel.y = linvel.y.max(2.0 * E);
         }
         let cuerpo = RigidBodyBuilder::dynamic()
             .translation(origen.as_vec3())
@@ -216,7 +220,7 @@ impl Escombros {
             for c in &mut self.cuerpos {
                 c.edad += DT;
                 if let Some(b) = self.fisica.bodies.get(c.handle) {
-                    let lento = b.linvel().length() < 0.6 && b.angvel().length() < 0.3;
+                    let lento = b.linvel().length() < 0.6 * E && b.angvel().length() < 0.3;
                     c.quieto = if lento { c.quieto + DT } else { 0.0 };
                 }
             }
@@ -230,7 +234,7 @@ impl Escombros {
                 continue;
             };
             let pose = *b.position();
-            let fuera = pose.translation.y < -64.0;
+            let fuera = pose.translation.y < -64.0 * E;
             let listo = b.is_sleeping() || c.quieto > 0.5 || c.edad > VIDA_MAX;
             if !(fuera || listo) {
                 i += 1;

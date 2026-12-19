@@ -1,7 +1,7 @@
 # Motor (nombre provisional)
 
 Motor de juegos en Rust pensado para que los LLMs creen juegos describiendo el mundo con datos.
-Primer objetivo: un mundo abierto 3D de vóxeles pequeños (25 cm) donde casi todo se puede destruir y se puede entrar a cualquier lugar.
+Primer objetivo: un mundo abierto 3D de vóxeles pequeños (12,5 cm) donde casi todo se puede destruir y se puede entrar a cualquier lugar.
 
 ## Estado: fase 3 (mapas reales de OpenStreetMap)
 
@@ -37,12 +37,14 @@ cargo build --release
 cargo test
 ```
 
-### Rendimiento
+### Rendimiento y memoria
 
-Cada cuadro solo se dibujan los chunks que caen dentro de la cámara y antes de que la niebla los tape.
-Desde 64 m se usa una copia del mundo a mitad de resolución (vóxeles de 50 cm, un dibujo por cada 2×2×2 chunks), que se actualiza sola cuando algo se destruye.
-Los vértices ocupan 20 bytes.
-En un mapa real de 1,3 km × 730 m esto bajó de 37.443 dibujos y 11,5 M de triángulos por cuadro a unos 550 dibujos y 0,25 M de triángulos.
+- **Vóxeles de 12,5 cm.** Las escenas se escriben en metros; el tamaño del vóxel es `motor_voxel::VOXEL_SIZE`. Cajas, edificios, barrios y la ciudad se diseñan en una cuadrícula de 25 cm y se pasan a 12,5 cm; los mapas reales se construyen a 12,5 cm directamente (muros y losas de 25 cm, ventanas de 50 cm).
+- **Chunks comprimidos:** cada chunk guarda una paleta de materiales e índices de 0 a 8 bits por vóxel. El terreno ocupa unas 4 veces menos que con un byte por vóxel.
+- **Streaming de mallas:** cada cuadro se elige qué dibujar: detalle completo hasta 48 m, luego 3 niveles a 1/2, 1/4 y 1/8 de resolución, y nada detrás de la niebla. Se malla lo que falta con un presupuesto por cuadro y se libera lo que no se usa, así la memoria de la GPU no depende del tamaño del mapa.
+- Solo se dibuja lo que cae dentro de la cámara. Los vértices ocupan 20 bytes.
+
+Comuna 13 (600 × 450 m, 12,5 cm): 354 MB de vóxeles, se construye en unos 3 s en 4 núcleos y dibuja unos 0,6 M de triángulos por cuadro.
 
 ### Mapas reales (OpenStreetMap)
 

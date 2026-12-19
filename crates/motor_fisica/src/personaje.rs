@@ -1,5 +1,5 @@
 use glam::{Vec2, Vec3};
-use motor_voxel::World;
+use motor_voxel::{VOXEL_SIZE, World};
 
 /// Lo que el jugador (o la IA de un NPC) quiere hacer en este paso.
 #[derive(Clone, Copy, Debug, Default)]
@@ -12,7 +12,8 @@ pub struct Intencion {
 
 /// Personaje con caja de colisión alineada a los ejes.
 ///
-/// `posicion` es el centro de los pies, en vóxeles. Con los valores por
+/// `posicion` es el centro de los pies, en vóxeles (las medidas se definen
+/// en metros y se pasan a vóxeles según [`VOXEL_SIZE`]). Con los valores por
 /// defecto mide 0,6 m de ancho y 1,8 m de alto: cabe por una puerta de
 /// 1 m x 2 m y sube escalones de hasta 0,5 m sin saltar.
 #[derive(Clone, Debug)]
@@ -36,24 +37,25 @@ const SUBPASO: f32 = 0.4;
 
 impl Personaje {
     pub fn new(posicion: Vec3) -> Self {
-        let gravedad = 100.0; // 25 m/s², más firme que la gravedad real
+        let v = 1.0 / VOXEL_SIZE; // vóxeles por metro
+        let gravedad = 25.0 * v; // 25 m/s², más firme que la gravedad real
         Self {
             posicion,
             velocidad: Vec3::ZERO,
-            medio_ancho: 1.2,
-            alto: 7.2,
+            medio_ancho: 0.3 * v,
+            alto: 1.8 * v,
             en_suelo: false,
-            escalon: 2.0,
-            vel_caminar: 18.0, // 4,5 m/s
-            vel_correr: 34.0,  // 8,5 m/s
+            escalon: 0.5 * v,
+            vel_caminar: 4.5 * v,
+            vel_correr: 8.5 * v,
             gravedad,
-            vel_salto: (2.0 * gravedad * 4.6).sqrt(), // ~1,15 m de salto
+            vel_salto: (2.0 * gravedad * 1.15 * v).sqrt(), // ~1,15 m de salto
         }
     }
 
     /// Altura de los ojos sobre los pies (vóxeles).
     pub fn ojos(&self) -> Vec3 {
-        self.posicion + Vec3::new(0.0, self.alto - 0.6, 0.0)
+        self.posicion + Vec3::new(0.0, self.alto - 0.15 / VOXEL_SIZE, 0.0)
     }
 
     fn choca(&self, world: &World, pos: Vec3) -> bool {
@@ -103,7 +105,7 @@ impl Personaje {
             self.en_suelo = false;
         }
         self.velocidad.y -= self.gravedad * dt;
-        self.velocidad.y = self.velocidad.y.max(-200.0);
+        self.velocidad.y = self.velocidad.y.max(-50.0 / VOXEL_SIZE);
 
         if self.atascado(world) {
             // Empujar hacia arriba hasta salir.
@@ -190,12 +192,16 @@ mod tests {
     fn piso() -> World {
         let mut w = World::new();
         w.fill_box(
-            IVec3::new(-20, 0, -20),
-            IVec3::new(60, 0, 60),
+            IVec3::new(-20 * E, 0, -20 * E),
+            IVec3::new(60 * E, 0, 60 * E),
             Material::RocaBase,
         );
         w
     }
+
+    /// Vóxeles por cada 25 cm (las pruebas se escribieron con vóxeles de 25 cm).
+    const E: i32 = (0.25 / VOXEL_SIZE) as i32;
+    const EF: f32 = E as f32;
 
     fn simular(p: &mut Personaje, w: &World, i: Intencion, segundos: f32) {
         let dt = 1.0 / 120.0;
@@ -207,7 +213,7 @@ mod tests {
     #[test]
     fn cae_y_queda_en_el_suelo() {
         let w = piso();
-        let mut p = Personaje::new(Vec3::new(5.0, 20.0, 5.0));
+        let mut p = Personaje::new(Vec3::new(5.0 * EF, 20.0 * EF, 5.0 * EF));
         simular(&mut p, &w, Intencion::default(), 2.0);
         assert!(p.en_suelo);
         assert!((p.posicion.y - 1.0).abs() < 0.01, "y = {}", p.posicion.y);
@@ -217,11 +223,11 @@ mod tests {
     fn pared_lo_detiene() {
         let mut w = piso();
         w.fill_box(
-            IVec3::new(10, 1, -10),
-            IVec3::new(10, 12, 20),
+            IVec3::new(10 * E, 1, -10 * E),
+            IVec3::new(10 * E, 12 * E, 20 * E),
             Material::Ladrillo,
         );
-        let mut p = Personaje::new(Vec3::new(5.0, 1.0, 5.0));
+        let mut p = Personaje::new(Vec3::new(5.0 * EF, 1.0, 5.0 * EF));
         simular(
             &mut p,
             &w,
@@ -232,7 +238,7 @@ mod tests {
             2.0,
         );
         assert!(
-            p.posicion.x <= 10.0 - p.medio_ancho + 0.01,
+            p.posicion.x <= 10.0 * EF - p.medio_ancho + 0.01,
             "x = {}",
             p.posicion.x
         );
@@ -244,12 +250,12 @@ mod tests {
         // Escalera: cada escalón 2 vóxeles (0,5 m).
         for i in 0..4 {
             w.fill_box(
-                IVec3::new(10 + i * 3, 1, -5),
-                IVec3::new(40, 2 + i * 2, 15),
+                IVec3::new((10 + i * 3) * E, 1, -5 * E),
+                IVec3::new(40 * E, (2 + i * 2) * E, 15 * E),
                 Material::Concreto,
             );
         }
-        let mut p = Personaje::new(Vec3::new(5.0, 1.0, 5.0));
+        let mut p = Personaje::new(Vec3::new(5.0 * EF, 1.0, 5.0 * EF));
         simular(
             &mut p,
             &w,
@@ -260,18 +266,18 @@ mod tests {
             1.2,
         );
         assert!(
-            p.posicion.y >= 9.0 - 0.01,
+            p.posicion.y >= 8.0 * EF + 1.0 - 0.01,
             "subió la escalera: y = {}",
             p.posicion.y
         );
 
         let mut w = piso();
         w.fill_box(
-            IVec3::new(10, 1, -5),
-            IVec3::new(12, 3, 15),
+            IVec3::new(10 * E, 1, -5 * E),
+            IVec3::new(12 * E, 3 * E, 15 * E),
             Material::Concreto,
         ); // 3 vóxeles
-        let mut p = Personaje::new(Vec3::new(5.0, 1.0, 5.0));
+        let mut p = Personaje::new(Vec3::new(5.0 * EF, 1.0, 5.0 * EF));
         simular(
             &mut p,
             &w,
@@ -282,7 +288,7 @@ mod tests {
             2.0,
         );
         assert!(
-            p.posicion.x < 10.0,
+            p.posicion.x < 10.0 * EF,
             "un muro de 0,75 m no se sube caminando"
         );
     }
@@ -291,11 +297,11 @@ mod tests {
     fn salta_a_una_cornisa_de_un_metro() {
         let mut w = piso();
         w.fill_box(
-            IVec3::new(10, 1, -5),
-            IVec3::new(20, 4, 15),
+            IVec3::new(10 * E, 1, -5 * E),
+            IVec3::new(20 * E, 4 * E, 15 * E),
             Material::Concreto,
         );
-        let mut p = Personaje::new(Vec3::new(5.0, 1.0, 5.0));
+        let mut p = Personaje::new(Vec3::new(5.0 * EF, 1.0, 5.0 * EF));
         simular(&mut p, &w, Intencion::default(), 0.5);
         simular(
             &mut p,
@@ -308,7 +314,7 @@ mod tests {
             1.5,
         );
         assert!(
-            p.posicion.y >= 5.0 - 0.01 && p.posicion.x > 11.0,
+            p.posicion.y >= 4.0 * EF + 1.0 - 0.01 && p.posicion.x > 11.0 * EF,
             "pos = {}",
             p.posicion
         );
@@ -319,12 +325,16 @@ mod tests {
         let mut w = piso();
         // Muro con una puerta de 4 x 8 vóxeles (1 m x 2 m) en z 3..6.
         w.fill_box(
-            IVec3::new(10, 1, -10),
-            IVec3::new(10, 12, 20),
+            IVec3::new(10 * E, 1, -10 * E),
+            IVec3::new(10 * E, 12 * E, 20 * E),
             Material::Ladrillo,
         );
-        w.fill_box(IVec3::new(10, 1, 3), IVec3::new(10, 8, 6), Material::Aire);
-        let mut p = Personaje::new(Vec3::new(5.0, 1.0, 5.0));
+        w.fill_box(
+            IVec3::new(10 * E, 1, 3 * E),
+            IVec3::new(10 * E, 8 * E, 6 * E + E - 1),
+            Material::Aire,
+        );
+        let mut p = Personaje::new(Vec3::new(5.0 * EF, 1.0, 5.0 * EF));
         simular(
             &mut p,
             &w,
@@ -334,6 +344,10 @@ mod tests {
             },
             2.0,
         );
-        assert!(p.posicion.x > 12.0, "pasó la puerta: x = {}", p.posicion.x);
+        assert!(
+            p.posicion.x > 12.0 * EF,
+            "pasó la puerta: x = {}",
+            p.posicion.x
+        );
     }
 }

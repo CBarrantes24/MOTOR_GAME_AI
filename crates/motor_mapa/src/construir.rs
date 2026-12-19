@@ -2,7 +2,7 @@
 
 use crate::datos::{Elemento, Elevacion, Osm, Punto, Terrarium, Zona};
 use glam::{IVec3, Vec2};
-use motor_voxel::{Material, VOXEL_SIZE, World};
+use motor_voxel::{Material, VOXEL_SIZE, World, vox, vox1};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -26,11 +26,13 @@ fn uno() -> f32 {
     1.0
 }
 
-/// Grosor de la capa de suelo bajo la superficie (vóxeles). Debajo hay roca
+/// Grosor de la capa de suelo bajo la superficie (2 m). Debajo hay roca
 /// base indestructible que ancla todo lo construido.
-const SUELO: i32 = 8;
-/// Altura de un piso (vóxeles; 11 = 2,75 m).
-const PISO: i32 = 11;
+const SUELO: i32 = (2.0 / VOXEL_SIZE) as i32;
+/// Altura de un piso (2,75 m).
+const PISO: i32 = (2.75 / VOXEL_SIZE) as i32;
+/// Grosor de muros, losas y techos (25 cm).
+const GROSOR: i32 = (0.25 / VOXEL_SIZE) as i32;
 
 /// Cuadrícula del mapa en vóxeles.
 pub(crate) struct Plano {
@@ -155,7 +157,7 @@ fn inicio(plano: &Plano, w: &World) -> [f32; 3] {
                 let (x, z) = (cx + dx, cz + dz);
                 if plano.dentro(x, z) && plano.calle[plano.idx(x, z)] {
                     let y = plano.altura(x, z) + 1;
-                    let libre = (0..8).all(|k| !w.get(IVec3::new(x, y + k, z)).is_solid());
+                    let libre = (0..vox(2.0)).all(|k| !w.get(IVec3::new(x, y + k, z)).is_solid());
                     if libre {
                         return [x as f32 + 0.5, y as f32, z as f32 + 0.5];
                     }
@@ -263,14 +265,27 @@ pub(crate) fn construir_con(
     );
     let vox_por_grado = (mx / vox_m, mz / vox_m);
 
-    // 1) Terreno.
+    // 1) Terreno: muestrear el relieve cada K vóxeles (el modelo de
+    // elevación tiene ~5 m por píxel) e interpolar entre muestras.
+    const K: i32 = 4;
+    let (gx, gz) = (ancho / K + 2, fondo / K + 2);
+    let mut rejilla = vec![0.0f64; (gx * gz) as usize];
+    for j in 0..gz {
+        let lat = zona.norte - ((j * K) as f64 + 0.5) / vox_por_grado.1;
+        for i in 0..gx {
+            let lon = zona.oeste + ((i * K) as f64 + 0.5) / vox_por_grado.0;
+            rejilla[(j * gx + i) as usize] = dem.altura(lat, lon);
+        }
+    }
     let mut metros = vec![0.0f64; (ancho * fondo) as usize];
     let (mut hmin, mut hmax) = (f64::MAX, f64::MIN);
     for z in 0..fondo {
-        let lat = zona.norte - (z as f64 + 0.5) / vox_por_grado.1;
+        let (j, fz) = ((z / K) as usize, (z % K) as f64 / K as f64);
         for x in 0..ancho {
-            let lon = zona.oeste + (x as f64 + 0.5) / vox_por_grado.0;
-            let h = dem.altura(lat, lon);
+            let (i, fx) = ((x / K) as usize, (x % K) as f64 / K as f64);
+            let g = |a: usize, b: usize| rejilla[b * gx as usize + a];
+            let h = (g(i, j) * (1.0 - fx) + g(i + 1, j) * fx) * (1.0 - fz)
+                + (g(i, j + 1) * (1.0 - fx) + g(i + 1, j + 1) * fx) * fz;
             hmin = hmin.min(h);
             hmax = hmax.max(h);
             metros[(z * ancho + x) as usize] = h;
@@ -326,7 +341,8 @@ pub(crate) fn construir_con(
                     let i = plano.idx(x, z);
                     plano.superficie[i] = Material::Vegetacion;
                     let h = hash(x as i64 * 7919 + z as i64, e.id);
-                    if x % 6 == 0 && z % 6 == 0 && h % 100 < densidad {
+                    let paso = vox1(1.5);
+                    if x % paso == 0 && z % paso == 0 && h % 100 < densidad {
                         arboles.push((x, z, h));
                     }
                 }
@@ -385,34 +401,92 @@ pub(crate) fn construir_con(
         }
     }
 
-    // 3) Llenar columnas: roca base, suelo y superficie.
-    for z in 0..fondo {
-        for x in 0..ancho {
-            let i = plano.idx(x, z);
-            let h = plano.alturas[i];
-            w.set(IVec3::new(x, h - SUELO, z), Material::RocaBase);
-            w.fill_box(
-                IVec3::new(x, h - SUELO + 1, z),
-                IVec3::new(x, h - 1, z),
-                Material::Tierra,
-            );
-            w.set(IVec3::new(x, h, z), plano.superficie[i]);
-            // Borde del mapa: pared de tierra hasta el fondo, para que no se
-            // vea hueco por los lados.
-            if x == 0 || z == 0 || x == ancho - 1 || z == fondo - 1 {
-                w.fill_box(
-                    IVec3::new(x, 1, z),
-                    IVec3::new(x, h - SUELO - 1, z),
-                    Material::Tierra,
-                );
+    // 3) Llenar columnas: roca base, suelo y superficie. Cada bloque de
+    // 32×32 columnas se llena aparte (en paralelo) escribiendo directo en
+    // sus chunks.
+    let cs = motor_voxel::CHUNK_SIZE;
+    let mut bloques = Vec::new();
+    for tz in 0..(fondo + cs - 1) / cs {
+        for tx in 0..(ancho + cs - 1) / cs {
+            let (x0, z0) = (tx * cs, tz * cs);
+            let (x1, z1) = ((x0 + cs).min(ancho), (z0 + cs).min(fondo));
+            let (mut ymin, mut ymax) = (i32::MAX, i32::MIN);
+            let mut mats = vec![Material::Tierra, Material::RocaBase];
+            for z in z0..z1 {
+                for x in x0..x1 {
+                    let h = plano.altura(x, z);
+                    let sup = plano.superficie[plano.idx(x, z)];
+                    if !mats.contains(&sup) {
+                        mats.push(sup);
+                    }
+                    let borde = x == 0 || z == 0 || x == ancho - 1 || z == fondo - 1;
+                    ymin = ymin.min(if borde { 1 } else { h - SUELO });
+                    ymax = ymax.max(h);
+                }
+            }
+            for cy in ymin.div_euclid(cs)..=ymax.div_euclid(cs) {
+                let key = IVec3::new(tx, cy, tz);
+                let previo = w.take_chunk(key);
+                bloques.push((key, previo, mats.clone()));
             }
         }
+    }
+    let llenos: Vec<(IVec3, motor_voxel::Chunk)> = {
+        use rayon::prelude::*;
+        let plano = &plano;
+        bloques
+            .into_par_iter()
+            .map(|(key, previo, mats)| {
+                let mut chunk = previo.unwrap_or_default();
+                chunk.reserve(&mats);
+                let (x0, y0, z0) = (key.x * cs, key.y * cs, key.z * cs);
+                let y1 = y0 + cs - 1;
+                for z in z0..(z0 + cs).min(fondo) {
+                    for x in x0..(x0 + cs).min(ancho) {
+                        let i = plano.idx(x, z);
+                        let h = plano.alturas[i];
+                        let borde = x == 0 || z == 0 || x == ancho - 1 || z == fondo - 1;
+                        // Borde del mapa: pared de tierra hasta el fondo, para
+                        // que no se vea hueco por los lados.
+                        let tramos = [
+                            (
+                                if borde { 1 } else { h - SUELO + 1 },
+                                h - 1,
+                                Material::Tierra,
+                            ),
+                            (h - SUELO, h - SUELO, Material::RocaBase),
+                            (h, h, plano.superficie[i]),
+                        ];
+                        let (lx, lz) = (x - x0, z - z0);
+                        for (a, b, m) in tramos {
+                            let (a, b) = (a.max(y0), b.min(y1));
+                            if a <= b {
+                                chunk.fill_local(
+                                    IVec3::new(lx, a - y0, lz),
+                                    IVec3::new(lx, b - y0, lz),
+                                    m,
+                                );
+                            }
+                        }
+                    }
+                }
+                (key, chunk)
+            })
+            .collect()
+    };
+    for (k, c) in llenos {
+        w.put_chunk(k, Some(c));
     }
     // Cauces: 1,5 m de profundidad.
     for (x, z) in cauces {
         let h = plano.altura(x, z);
-        w.fill_box(IVec3::new(x, h - 5, z), IVec3::new(x, h, z), Material::Aire);
-        w.set(IVec3::new(x, h - 6, z), Material::Tierra);
+        let fondo_cauce = h - vox(1.5);
+        w.fill_box(
+            IVec3::new(x, fondo_cauce + 1, z),
+            IVec3::new(x, h, z),
+            Material::Aire,
+        );
+        w.set(IVec3::new(x, fondo_cauce, z), Material::Tierra);
         let i = plano.idx(x, z);
         plano.calle[i] = false;
     }
@@ -434,11 +508,12 @@ pub(crate) fn construir_con(
         if plano.calle[plano.idx(x, z)] || w.get(IVec3::new(x, y, z)).is_solid() {
             continue;
         }
-        let alto = 6 + (h % 7) as i32;
-        let r = 2 + (h / 7 % 3) as i32;
+        // Tronco de 1,5 a 3 m y copa de 0,5 a 1 m de radio.
+        let alto = vox(1.5 + (h % 7) as f32 * 0.25);
+        let r = vox1(0.5 + (h / 7 % 3) as f32 * 0.25);
         w.fill_box(
             IVec3::new(x, y, z),
-            IVec3::new(x, y + alto, z),
+            IVec3::new(x + GROSOR - 1, y + alto, z + GROSOR - 1),
             Material::Madera,
         );
         let c = IVec3::new(x, y + alto, z);
@@ -482,7 +557,8 @@ fn construir_edificio(
 ) -> bool {
     let pol: Vec<Vec2> = anillo.iter().map(|p| plano.a_voxel(*p)).collect();
     let celdas = rasterizar(&pol, plano.ancho, plano.fondo);
-    if celdas.len() < 16 {
+    // Menos de 1 m² no es un edificio que se pueda construir.
+    if (celdas.len() as f32) < 1.0 / (VOXEL_SIZE * VOXEL_SIZE) {
         return false;
     }
     let dentro: std::collections::HashSet<(i32, i32)> = celdas.iter().copied().collect();
@@ -492,7 +568,9 @@ fn construir_edificio(
         .min()
         .unwrap();
     let pisos = pisos(e);
-    let alto_piso = ((PISO as f32) / escala_h.max(1.0)).round().max(8.0) as i32;
+    let alto_piso = ((PISO as f32) / escala_h.max(1.0))
+        .round()
+        .max(vox(2.0) as f32) as i32;
     let tipo = e.tag("building").unwrap_or("yes");
     let muros = if pisos >= 6
         || matches!(
@@ -514,12 +592,16 @@ fn construir_edificio(
     } else {
         Material::Ladrillo
     };
+    // Celda de muro: a menos de GROSOR del exterior.
     let borde = |x: i32, z: i32| {
-        [(1, 0), (-1, 0), (0, 1), (0, -1)]
-            .iter()
-            .any(|(dx, dz)| !dentro.contains(&(x + dx, z + dz)))
+        (1..=GROSOR).any(|k| {
+            [(k, 0), (-k, 0), (0, k), (0, -k)]
+                .iter()
+                .any(|(dx, dz)| !dentro.contains(&(x + dx, z + dz)))
+        })
     };
     let techo = base + pisos * alto_piso;
+    let ventana = vox1(1.5);
 
     for &(x, z) in &celdas {
         // Terraza: excavar la ladera sobre la base.
@@ -534,23 +616,32 @@ fn construir_edificio(
         let es_borde = borde(x, z);
         for p in 0..pisos {
             let y0 = base + p * alto_piso;
-            w.set(IVec3::new(x, y0, z), Material::Concreto);
+            w.fill_box(
+                IVec3::new(x, y0, z),
+                IVec3::new(x, y0 + GROSOR - 1, z),
+                Material::Concreto,
+            );
             if es_borde {
                 w.fill_box(
-                    IVec3::new(x, y0 + 1, z),
+                    IVec3::new(x, y0 + GROSOR, z),
                     IVec3::new(x, y0 + alto_piso - 1, z),
                     muros,
                 );
-                if (x + z).rem_euclid(6) >= 4 && muros != Material::Madera {
+                // Ventanas de 0,5 m cada 1,5 m, de 1 m a 2 m de altura.
+                if (x + z).rem_euclid(ventana) >= ventana - vox1(0.5) && muros != Material::Madera {
                     w.fill_box(
-                        IVec3::new(x, y0 + 4, z),
-                        IVec3::new(x, y0 + 7, z),
+                        IVec3::new(x, y0 + vox(1.0), z),
+                        IVec3::new(x, y0 + vox(2.0) - 1, z),
                         Material::Vidrio,
                     );
                 }
             }
         }
-        w.set(IVec3::new(x, techo, z), Material::Concreto);
+        w.fill_box(
+            IVec3::new(x, techo, z),
+            IVec3::new(x, techo + GROSOR - 1, z),
+            Material::Concreto,
+        );
     }
 
     // Puerta: en la celda de borde que da a una calle (o la más baja si no hay).
@@ -565,7 +656,7 @@ fn construir_edificio(
                 continue;
             }
             let dif = (plano.altura(ox, oz) - base).abs();
-            let costo = dif * 4
+            let costo = dif * 4 / GROSOR
                 + if plano.calle[plano.idx(ox, oz)] {
                     0
                 } else {
@@ -578,10 +669,12 @@ fn construir_edificio(
     }
     if let Some((_, (x, z))) = mejor {
         for &(bx, bz) in &celdas {
-            if borde(bx, bz) && (bx - x).abs() <= 1 && (bz - z).abs() <= 1 {
+            // Puerta de ~1 m de ancho y 2 m de alto, atravesando el muro.
+            let r = vox(0.5);
+            if borde(bx, bz) && (bx - x).abs() <= r && (bz - z).abs() <= r {
                 w.fill_box(
-                    IVec3::new(bx, base + 1, bz),
-                    IVec3::new(bx, base + 8, bz),
+                    IVec3::new(bx, base + GROSOR, bz),
+                    IVec3::new(bx, base + GROSOR + vox(2.0), bz),
                     Material::Aire,
                 );
             }
@@ -641,10 +734,12 @@ mod tests {
         });
         let (bx, bz) = (p.x as i32, p.y as i32);
         let base = (0..3).map(|d| plano.altura(bx + d, bz)).min().unwrap();
-        let col: Vec<Material> = (0..60).map(|y| w.get(IVec3::new(bx, y, bz))).collect();
+        let col: Vec<Material> = (0..vox(15.0))
+            .map(|y| w.get(IVec3::new(bx, y, bz)))
+            .collect();
         assert!(col.contains(&Material::Concreto));
         assert!(
-            col.iter().filter(|m| **m == Material::Aire).count() > 20,
+            col.iter().filter(|m| **m == Material::Aire).count() > vox(5.0) as usize,
             "interior hueco"
         );
         let _ = base;

@@ -180,7 +180,11 @@ impl Renderer {
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("voxel"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                include_str!("shader.wgsl")
+                    .replace("VOXELES_POR_METRO", &format!("{:.4}", 1.0 / VOXEL_SIZE))
+                    .into(),
+            ),
         });
         let uniform_entry = |vis| wgpu::BindGroupLayoutEntry {
             binding: 0,

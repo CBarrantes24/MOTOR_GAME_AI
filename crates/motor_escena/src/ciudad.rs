@@ -5,7 +5,7 @@
 //!
 //! Todo sale de la semilla: la misma semilla genera siempre la misma ciudad.
 
-use crate::{Edificio, construir_edificio};
+use crate::{EdificioD as Edificio, construir_edificio, d};
 use glam::IVec3;
 use motor_voxel::{Material, World};
 use schemars::JsonSchema;
@@ -17,20 +17,20 @@ pub struct Ciudad {
     /// Semilla del generador.
     #[serde(default)]
     pub semilla: u64,
-    /// Tamaño en X (vóxeles). El río corre a lo largo de Z por el centro.
-    pub ancho: u32,
-    /// Tamaño en Z (vóxeles).
-    pub fondo: u32,
-    /// Altura de los cerros en los bordes del valle (vóxeles; 160 = 40 m).
+    /// Tamaño en X (metros). El río corre a lo largo de Z por el centro.
+    pub ancho: f32,
+    /// Tamaño en Z (metros).
+    pub fondo: f32,
+    /// Altura de los cerros en los bordes del valle (metros).
     #[serde(default = "default_altura")]
-    pub altura_cerros: u32,
+    pub altura_cerros: f32,
     /// Fracción de lotes de ladera ocupados por casas (0 a 1).
     #[serde(default = "default_densidad")]
     pub densidad: f32,
 }
 
-fn default_altura() -> u32 {
-    160
+fn default_altura() -> f32 {
+    40.0
 }
 fn default_densidad() -> f32 {
     0.85
@@ -120,7 +120,7 @@ impl Terreno {
 
 impl Ciudad {
     pub fn terreno(&self) -> Terreno {
-        let (ancho, fondo) = (self.ancho as i32, self.fondo as i32);
+        let (ancho, fondo) = (d(self.ancho), d(self.fondo));
         let s = self.semilla;
         let medio = ancho as f32 * 0.5;
         let centro = medio * 0.36; // medio ancho de la franja plana del centro
@@ -138,7 +138,9 @@ impl Ciudad {
                 let d = (x as f32 - rio_x[z as usize]).abs();
                 let t = ((d - centro) / (medio - centro)).clamp(0.0, 1.0);
                 let ruido = fbm(s, x as f32 / 90.0, z as f32 / 90.0);
-                let h = BASE as f32 + self.altura_cerros as f32 * t.powf(1.5) + ruido * 18.0 * t;
+                let h = BASE as f32
+                    + crate::d(self.altura_cerros) as f32 * t.powf(1.5)
+                    + ruido * 18.0 * t;
                 let i = (z * ancho + x) as usize;
                 alturas[i] = h.round().max(BASE as f32) as i32;
                 zonas[i] = if d <= (RIO + 2) as f32 {
@@ -161,7 +163,7 @@ impl Ciudad {
         }
     }
 
-    /// Punto de inicio (vóxeles): en una calle del centro, lo más cerca
+    /// Punto de inicio (celdas de diseño de 25 cm): en una calle del centro, lo más cerca
     /// posible del medio del mapa.
     pub fn punto_inicio(&self) -> [f32; 3] {
         let t = self.terreno();
@@ -435,9 +437,9 @@ mod tests {
     fn ciudad() -> Ciudad {
         Ciudad {
             semilla: 7,
-            ancho: 384,
-            fondo: 288,
-            altura_cerros: 120,
+            ancho: 96.0,
+            fondo: 72.0,
+            altura_cerros: 30.0,
             densidad: 0.85,
         }
     }

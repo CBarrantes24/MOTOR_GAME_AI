@@ -45,8 +45,8 @@ fn hash3(p: vec3<f32>) -> f32 {
 @fragment
 fn fs(i: VOut) -> @location(0) vec4<f32> {
     let n = normalize(i.normal);
-    // Vóxel al que pertenece el fragmento (0,25 m por vóxel).
-    let cell = floor(i.local * 4.0 - n * 0.5);
+    // Vóxel al que pertenece el fragmento.
+    let cell = floor(i.local * VOXELES_POR_METRO - n * 0.5);
     let grain = 0.88 + 0.12 * hash3(cell);
     // Colores de material definidos en sRGB: pasarlos a lineal.
     let albedo = pow(i.color, vec3<f32>(2.2)) * grain;

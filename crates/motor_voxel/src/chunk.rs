@@ -67,7 +67,9 @@ impl Chunk {
         self.solid = old.solid;
         self.bits = bits;
         self.data = vec![0u64; words].into_boxed_slice();
-        if bits > 0 && old.bits > 0 {
+        // Todo aire (índice 0): no hay nada que copiar.
+        let vacio = old.solid == 0 && old.palette[0] == Material::Aire as u8;
+        if bits > 0 && old.bits > 0 && !vacio {
             for i in 0..CHUNK_VOLUME {
                 let v = old.read(i);
                 self.write(i, v);
@@ -136,6 +138,14 @@ impl Chunk {
         }
     }
 
+    /// Agrega materiales a la paleta antes de escribir mucho, para que los
+    /// índices se ensanchen una sola vez (barato mientras el chunk está vacío).
+    pub fn reserve(&mut self, materiales: &[Material]) {
+        for m in materiales {
+            self.palette_index(*m);
+        }
+    }
+
     /// Posición de `m` en la paleta; la agrega (y ensancha los índices) si falta.
     fn palette_index(&mut self, m: Material) -> usize {
         if let Some(p) = self.palette.iter().position(|&x| x == m as u8) {
@@ -158,7 +168,8 @@ impl Chunk {
     /// Quita de la paleta los materiales que ya no se usan y achica los
     /// índices si se puede (después de construir o de destruir mucho).
     pub fn compact(&mut self) {
-        if self.bits == 0 {
+        // Con 1 o 2 bits lo que se ahorra es poco y revisar cuesta.
+        if self.bits <= 2 {
             return;
         }
         let mut used = vec![false; self.palette.len()];

@@ -30,31 +30,44 @@ pub struct Escena {
     pub acciones: Vec<Accion>,
 }
 
-/// Suelo: una capa de roca base indestructible (y = 0) y capas de tierra encima.
+/// Suelo: una capa de roca base indestructible (y = 0) y tierra encima.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Suelo {
-    /// Tamaño en X (vóxeles).
-    pub ancho: u32,
-    /// Tamaño en Z (vóxeles).
-    pub fondo: u32,
-    /// Capas de tierra sobre la roca base.
-    #[serde(default = "default_capas_tierra")]
-    pub capas_tierra: u32,
+    /// Tamaño en X (metros).
+    pub ancho: f32,
+    /// Tamaño en Z (metros).
+    pub fondo: f32,
+    /// Espesor de la tierra sobre la roca base (metros).
+    #[serde(default = "default_tierra")]
+    pub tierra: f32,
 }
 
-fn default_capas_tierra() -> u32 {
-    2
+fn default_tierra() -> f32 {
+    0.5
+}
+
+/// Las escenas se escriben en metros. Las piezas procedurales (cajas,
+/// edificios, barrios, ciudad) se arman en una cuadrícula de diseño de 25 cm
+/// y luego se pasan a la resolución del motor; los mapas reales se
+/// construyen directamente a resolución completa.
+pub const DISENO: f32 = 0.25;
+/// Vóxeles del motor por celda de diseño.
+pub const FACTOR: i32 = (DISENO / motor_voxel::VOXEL_SIZE) as i32;
+
+/// Metros a celdas de diseño.
+pub(crate) fn d(m: f32) -> i32 {
+    (m / DISENO).round() as i32
 }
 
 /// Algo que se construye en el mundo.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "tipo", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Elemento {
-    /// Caja maciza entre dos esquinas (inclusive).
+    /// Caja maciza entre dos esquinas (metros).
     Caja {
-        min: [i32; 3],
-        max: [i32; 3],
+        min: [f32; 3],
+        max: [f32; 3],
         material: Material,
     },
     /// Edificio hueco con pisos, ventanas y puerta: se puede entrar.
@@ -72,17 +85,17 @@ pub enum Elemento {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Edificio {
-    /// Esquina mínima (x, y, z); y es el nivel del primer piso.
-    pub origen: [i32; 3],
-    /// Tamaño en X (mínimo 6).
-    pub ancho: u32,
-    /// Tamaño en Z (mínimo 6).
-    pub fondo: u32,
+    /// Esquina mínima (x, y, z) en metros; y es el nivel del primer piso.
+    pub origen: [f32; 3],
+    /// Tamaño en X (metros, mínimo 1,5).
+    pub ancho: f32,
+    /// Tamaño en Z (metros, mínimo 1,5).
+    pub fondo: f32,
     /// Número de pisos (1 a 30).
     pub pisos: u32,
-    /// Altura de cada piso en vóxeles (12 = 3 m).
+    /// Altura de cada piso en metros (mínimo 2,5).
     #[serde(default = "default_altura_piso")]
-    pub altura_piso: u32,
+    pub altura_piso: f32,
     #[serde(default = "default_muros")]
     pub material_muros: Material,
     #[serde(default = "default_losas")]
@@ -93,8 +106,38 @@ pub struct Edificio {
     pub puerta: bool,
 }
 
-fn default_altura_piso() -> u32 {
-    12
+impl Edificio {
+    pub(crate) fn diseno(&self) -> EdificioD {
+        EdificioD {
+            origen: [d(self.origen[0]), d(self.origen[1]), d(self.origen[2])],
+            ancho: d(self.ancho).max(1) as u32,
+            fondo: d(self.fondo).max(1) as u32,
+            pisos: self.pisos,
+            altura_piso: d(self.altura_piso).max(1) as u32,
+            material_muros: self.material_muros,
+            material_losas: self.material_losas,
+            ventanas: self.ventanas,
+            puerta: self.puerta,
+        }
+    }
+}
+
+/// Edificio en celdas de diseño (25 cm).
+#[derive(Clone, Debug)]
+pub(crate) struct EdificioD {
+    pub origen: [i32; 3],
+    pub ancho: u32,
+    pub fondo: u32,
+    pub pisos: u32,
+    pub altura_piso: u32,
+    pub material_muros: Material,
+    pub material_losas: Material,
+    pub ventanas: bool,
+    pub puerta: bool,
+}
+
+fn default_altura_piso() -> f32 {
+    3.0
 }
 fn default_muros() -> Material {
     Material::Ladrillo
@@ -109,15 +152,15 @@ fn si() -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Barrio {
-    /// Esquina mínima del barrio a nivel del suelo.
-    pub origen: [i32; 3],
+    /// Esquina mínima del barrio a nivel del suelo (metros).
+    pub origen: [f32; 3],
     /// Casas en X.
     pub casas_x: u32,
     /// Casas en Z (hacia arriba de la ladera).
     pub casas_z: u32,
-    /// Cuántos vóxeles sube el terreno por cada fila de casas.
+    /// Cuántos metros sube el terreno por cada fila de casas.
     #[serde(default = "default_pendiente")]
-    pub pendiente: u32,
+    pub pendiente: f32,
     /// Pisos máximos por casa (1 a 5).
     #[serde(default = "default_pisos_max")]
     pub pisos_max: u32,
@@ -126,8 +169,8 @@ pub struct Barrio {
     pub semilla: u64,
 }
 
-fn default_pendiente() -> u32 {
-    6
+fn default_pendiente() -> f32 {
+    1.5
 }
 fn default_pisos_max() -> u32 {
     3
@@ -140,7 +183,9 @@ pub enum Accion {
     /// Esfera de destrucción. Rompe todo material con dureza <= potencia.
     /// Durezas: vidrio 1, madera 2, tierra 3, ladrillo 4, concreto 6, metal 9.
     Explosion {
+        /// Centro en metros.
         centro: [f32; 3],
+        /// Radio en metros.
         radio: f32,
         potencia: u8,
     },
@@ -154,16 +199,16 @@ impl Accion {
                 radio,
                 potencia,
             } => Explosion {
-                center: Vec3::from_array(centro),
-                radius: radio,
+                center: Vec3::from_array(centro) / motor_voxel::VOXEL_SIZE,
+                radius: radio / motor_voxel::VOXEL_SIZE,
                 power: potencia,
             },
         }
     }
 }
 
-/// Límite de seguridad para que una escena no pida memoria absurda.
-pub const MAX_LADO: u32 = 10240;
+/// Límite de seguridad para que una escena no pida memoria absurda (metros).
+pub const MAX_LADO: f32 = 2560.0;
 
 impl Escena {
     pub fn from_json(texto: &str) -> Result<Escena, String> {
@@ -180,21 +225,21 @@ impl Escena {
     /// Devuelve la lista de errores con una explicación accionable.
     pub fn validar(&self) -> Vec<String> {
         let mut e = Vec::new();
-        if self.suelo.ancho == 0
-            || self.suelo.fondo == 0
-            || self.suelo.ancho > MAX_LADO
-            || self.suelo.fondo > MAX_LADO
-        {
+        let lado_ok = |v: f32| (0.25..=MAX_LADO).contains(&v);
+        if !lado_ok(self.suelo.ancho) || !lado_ok(self.suelo.fondo) {
             e.push(format!(
-                "suelo: ancho y fondo deben estar entre 1 y {MAX_LADO} vóxeles"
+                "suelo: ancho y fondo deben estar entre 0,25 y {MAX_LADO} metros"
             ));
+        }
+        if !(0.0..=64.0).contains(&self.suelo.tierra) {
+            e.push("suelo: tierra debe estar entre 0 y 64 metros".into());
         }
         for (i, el) in self.elementos.iter().enumerate() {
             match el {
                 Elemento::Edificio(b) => {
-                    if b.ancho < 6 || b.fondo < 6 {
+                    if b.ancho < 1.5 || b.fondo < 1.5 || b.ancho > 400.0 || b.fondo > 400.0 {
                         e.push(format!(
-                            "elementos[{i}] (edificio): ancho y fondo mínimos son 6 vóxeles"
+                            "elementos[{i}] (edificio): ancho y fondo deben estar entre 1,5 y 400 metros"
                         ));
                     }
                     if !(1..=30).contains(&b.pisos) {
@@ -203,8 +248,8 @@ impl Escena {
                             b.pisos
                         ));
                     }
-                    if b.altura_piso < 10 {
-                        e.push(format!("elementos[{i}] (edificio): altura_piso mínima es 10 (2,5 m) para que quepa la puerta"));
+                    if !(2.5..=10.0).contains(&b.altura_piso) {
+                        e.push(format!("elementos[{i}] (edificio): altura_piso debe estar entre 2,5 y 10 metros (2,5 para que quepa la puerta)"));
                     }
                 }
                 Elemento::Barrio(b) => {
@@ -218,10 +263,16 @@ impl Escena {
                             "elementos[{i}] (barrio): pisos_max debe estar entre 1 y 5"
                         ));
                     }
+                    if !(0.0..=10.0).contains(&b.pendiente) {
+                        e.push(format!(
+                            "elementos[{i}] (barrio): pendiente entre 0 y 10 metros por fila"
+                        ));
+                    }
                 }
                 Elemento::Ciudad(c) => {
-                    if c.ancho < 256 || c.fondo < 128 || c.ancho > MAX_LADO || c.fondo > MAX_LADO {
-                        e.push(format!("elementos[{i}] (ciudad): ancho entre 256 y {MAX_LADO}, fondo entre 128 y {MAX_LADO}"));
+                    if c.ancho < 64.0 || c.fondo < 32.0 || c.ancho > MAX_LADO || c.fondo > MAX_LADO
+                    {
+                        e.push(format!("elementos[{i}] (ciudad): ancho entre 64 y {MAX_LADO} m, fondo entre 32 y {MAX_LADO} m"));
                     }
                     if c.ancho > self.suelo.ancho || c.fondo > self.suelo.fondo {
                         e.push(format!("elementos[{i}] (ciudad): no cabe en el suelo; usa suelo.ancho >= {} y suelo.fondo >= {}", c.ancho, c.fondo));
@@ -231,9 +282,9 @@ impl Escena {
                             "elementos[{i}] (ciudad): densidad debe estar entre 0 y 1"
                         ));
                     }
-                    if c.altura_cerros > 400 {
+                    if !(0.0..=100.0).contains(&c.altura_cerros) {
                         e.push(format!(
-                            "elementos[{i}] (ciudad): altura_cerros máxima 400 (100 m)"
+                            "elementos[{i}] (ciudad): altura_cerros entre 0 y 100 metros"
                         ));
                     }
                 }
@@ -243,10 +294,10 @@ impl Escena {
                     }
                 }
                 Elemento::Caja { min, max, .. } => {
-                    let size = (IVec3::from_array(*max) - IVec3::from_array(*min)).abs();
-                    if size.max_element() as u32 > MAX_LADO {
+                    let size = (Vec3::from_array(*max) - Vec3::from_array(*min)).abs();
+                    if size.max_element() > MAX_LADO {
                         e.push(format!(
-                            "elementos[{i}] (caja): lado máximo {MAX_LADO} vóxeles"
+                            "elementos[{i}] (caja): lado máximo {MAX_LADO} metros"
                         ));
                     }
                 }
@@ -254,20 +305,24 @@ impl Escena {
         }
         for (i, a) in self.acciones.iter().enumerate() {
             let Accion::Explosion { radio, .. } = a;
-            if !(0.0..=64.0).contains(radio) {
+            if !(0.0..=16.0).contains(radio) {
                 e.push(format!(
-                    "acciones[{i}] (explosion): radio debe estar entre 0 y 64 vóxeles"
+                    "acciones[{i}] (explosion): radio debe estar entre 0 y 16 metros"
                 ));
             }
         }
         e
     }
 
-    /// Punto de inicio del jugador en vóxeles, si la escena lo define
-    /// (una ciudad pone uno en una calle del centro).
+    /// Punto de inicio del jugador en vóxeles del motor, si la escena lo
+    /// define (una ciudad pone uno en una calle del centro).
     pub fn inicio(&self) -> Option<[f32; 3]> {
         self.elementos.iter().find_map(|e| match e {
-            Elemento::Ciudad(c) => Some(c.punto_inicio()),
+            Elemento::Ciudad(c) => {
+                let p = c.punto_inicio();
+                let f = FACTOR as f32;
+                Some([p[0] * f, p[1] * f, p[2] * f])
+            }
             _ => None,
         })
     }
@@ -280,31 +335,49 @@ impl Escena {
     /// Construye el mundo y devuelve también el punto de inicio del jugador
     /// (vóxeles), si la escena tiene una ciudad o un mapa real.
     pub fn construir_con_inicio(&self) -> (World, Option<[f32; 3]>) {
-        let mut w = World::new();
         let mut inicio = self.inicio();
-        let (ax, fz) = (self.suelo.ancho as i32 - 1, self.suelo.fondo as i32 - 1);
-        w.fill_box(IVec3::ZERO, IVec3::new(ax, 0, fz), Material::RocaBase);
-        if self.suelo.capas_tierra > 0 {
-            w.fill_box(
+        // 1) Suelo y piezas procedurales en la cuadrícula de diseño (25 cm).
+        let mut dis = World::new();
+        let (ax, fz) = (d(self.suelo.ancho) - 1, d(self.suelo.fondo) - 1);
+        dis.fill_box(IVec3::ZERO, IVec3::new(ax, 0, fz), Material::RocaBase);
+        let tierra = d(self.suelo.tierra);
+        if tierra > 0 {
+            dis.fill_box(
                 IVec3::new(0, 1, 0),
-                IVec3::new(ax, self.suelo.capas_tierra as i32, fz),
+                IVec3::new(ax, tierra, fz),
                 Material::Tierra,
             );
         }
         for el in &self.elementos {
             match el {
                 Elemento::Caja { min, max, material } => {
-                    w.fill_box(IVec3::from_array(*min), IVec3::from_array(*max), *material)
+                    let a = Vec3::from_array(*min) / DISENO;
+                    let b = Vec3::from_array(*max) / DISENO;
+                    dis.fill_box(
+                        a.round().as_ivec3(),
+                        b.round().as_ivec3() - IVec3::ONE,
+                        *material,
+                    )
                 }
-                Elemento::Edificio(b) => construir_edificio(&mut w, b),
-                Elemento::Barrio(b) => construir_barrio(&mut w, b),
-                Elemento::Ciudad(c) => c.construir(&mut w),
-                Elemento::MapaReal(m) => match m.construir(&mut w) {
+                Elemento::Edificio(b) => construir_edificio(&mut dis, &b.diseno()),
+                Elemento::Barrio(b) => construir_barrio(&mut dis, b),
+                Elemento::Ciudad(c) => c.construir(&mut dis),
+                Elemento::MapaReal(_) => {}
+            }
+        }
+        // 2) A la resolución del motor.
+        let mut w = World::new();
+        dis.upsample_into(&mut w, FACTOR);
+        drop(dis);
+        // 3) Mapas reales, a resolución completa.
+        for el in &self.elementos {
+            if let Elemento::MapaReal(m) = el {
+                match m.construir(&mut w) {
                     Ok((_, p)) => inicio = inicio.or(Some(p)),
                     // `validar` ya revisa los archivos; esto solo ocurre si
                     // están dañados.
                     Err(err) => eprintln!("mapa_real: {err}"),
-                },
+                }
             }
         }
         w.compact();
@@ -312,7 +385,7 @@ impl Escena {
     }
 }
 
-pub(crate) fn construir_edificio(w: &mut World, b: &Edificio) {
+pub(crate) fn construir_edificio(w: &mut World, b: &EdificioD) {
     let o = IVec3::from_array(b.origen);
     let (ax, fz, h) = (b.ancho as i32 - 1, b.fondo as i32 - 1, b.altura_piso as i32);
     for piso in 0..b.pisos as i32 {
@@ -414,10 +487,11 @@ impl Rng {
 
 fn construir_barrio(w: &mut World, b: &Barrio) {
     const LOTE: i32 = 24; // 6 m por lote, incluida la calle
-    let o = IVec3::from_array(b.origen);
+    let o = IVec3::new(d(b.origen[0]), d(b.origen[1]), d(b.origen[2]));
+    let pendiente = d(b.pendiente);
     let mut rng = Rng(b.semilla);
     for j in 0..b.casas_z as i32 {
-        let base_y = o.y + j * b.pendiente as i32;
+        let base_y = o.y + j * pendiente;
         // Terraza de tierra de la ladera bajo esta fila.
         if base_y > o.y {
             w.fill_box(
@@ -435,7 +509,7 @@ fn construir_barrio(w: &mut World, b: &Barrio) {
             let fondo = rng.range(14, 20);
             let pisos = rng.range(1, b.pisos_max);
             let madera = rng.range(0, 9) == 0;
-            let casa = Edificio {
+            let casa = EdificioD {
                 origen: [o.x + i * LOTE + 2, base_y, o.z + j * LOTE + 2],
                 ancho,
                 fondo,
@@ -460,15 +534,15 @@ pub fn ejemplo_ciudad() -> Escena {
     Escena {
         nombre: "Ciudad del valle".into(),
         suelo: Suelo {
-            ancho: 1024,
-            fondo: 768,
-            capas_tierra: 0,
+            ancho: 256.0,
+            fondo: 192.0,
+            tierra: 0.0,
         },
         elementos: vec![Elemento::Ciudad(ciudad::Ciudad {
             semilla: 1987,
-            ancho: 1024,
-            fondo: 768,
-            altura_cerros: 160,
+            ancho: 256.0,
+            fondo: 192.0,
+            altura_cerros: 40.0,
             densidad: 0.85,
         })],
         acciones: vec![],
@@ -480,25 +554,25 @@ pub fn ejemplo() -> Escena {
     Escena {
         nombre: "Ladera de ejemplo".into(),
         suelo: Suelo {
-            ancho: 256,
-            fondo: 256,
-            capas_tierra: 2,
+            ancho: 64.0,
+            fondo: 64.0,
+            tierra: 0.5,
         },
         elementos: vec![
             Elemento::Barrio(Barrio {
-                origen: [8, 3, 8],
+                origen: [2.0, 0.75, 2.0],
                 casas_x: 6,
                 casas_z: 5,
-                pendiente: 6,
+                pendiente: 1.5,
                 pisos_max: 3,
                 semilla: 1987,
             }),
             Elemento::Edificio(Edificio {
-                origen: [180, 3, 40],
-                ancho: 40,
-                fondo: 32,
+                origen: [45.0, 0.75, 10.0],
+                ancho: 10.0,
+                fondo: 8.0,
                 pisos: 8,
-                altura_piso: 12,
+                altura_piso: 3.0,
                 material_muros: Material::Concreto,
                 material_losas: Material::Concreto,
                 ventanas: true,
@@ -507,13 +581,13 @@ pub fn ejemplo() -> Escena {
         ],
         acciones: vec![
             Accion::Explosion {
-                centro: [40.0, 10.0, 10.0],
-                radio: 6.0,
+                centro: [10.0, 2.5, 2.5],
+                radio: 1.5,
                 potencia: 5,
             },
             Accion::Explosion {
-                centro: [181.0, 20.0, 41.0],
-                radio: 4.0,
+                centro: [45.25, 5.0, 10.25],
+                radio: 1.0,
                 potencia: 9,
             },
         ],
@@ -534,7 +608,7 @@ mod tests {
     #[test]
     fn errores_accionables() {
         let txt = r#"{"nombre":"x","suelo":{"ancho":10,"fondo":10},
-            "elementos":[{"tipo":"edificio","origen":[0,3,0],"ancho":4,"fondo":8,"pisos":0}]}"#;
+            "elementos":[{"tipo":"edificio","origen":[0,0.75,0],"ancho":1,"fondo":2,"pisos":0}]}"#;
         let err = Escena::from_json(txt).unwrap_err();
         assert!(err.contains("elementos[0]"));
         assert!(err.contains("pisos"));
@@ -548,7 +622,7 @@ mod tests {
 
     #[test]
     fn edificio_tiene_puerta_e_interior() {
-        let b = Edificio {
+        let b = EdificioD {
             origen: [0, 3, 0],
             ancho: 12,
             fondo: 12,
@@ -573,10 +647,10 @@ mod tests {
     #[test]
     fn barrio_determinista() {
         let b = Barrio {
-            origen: [0, 3, 0],
+            origen: [0.0, 0.75, 0.0],
             casas_x: 3,
             casas_z: 3,
-            pendiente: 6,
+            pendiente: 1.5,
             pisos_max: 3,
             semilla: 42,
         };

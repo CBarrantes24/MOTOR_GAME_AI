@@ -68,7 +68,7 @@ impl World {
     pub fn new() -> Self {
         Self {
             chunks: FxHashMap::default(),
-            support_search_limit: 250_000,
+            support_search_limit: 2_000_000,
         }
     }
 
@@ -120,8 +120,41 @@ impl World {
         }
     }
 
+    /// Copia este mundo en `dst` con cada vóxel convertido en un cubo de
+    /// `factor`³ vóxeles (para pasar escenas diseñadas en una cuadrícula más
+    /// gruesa a la resolución del motor). `factor` debe ser 1, 2 o 4.
+    pub fn upsample_into(&self, dst: &mut World, factor: i32) {
+        assert!(matches!(factor, 1 | 2 | 4));
+        let sub = CHUNK_SIZE / factor;
+        for (key, src) in &self.chunks {
+            for o in 0..factor * factor * factor {
+                let off = IVec3::new(o % factor, (o / factor) % factor, o / (factor * factor));
+                let dkey = *key * factor + off;
+                let mut out = dst.chunks.remove(&dkey).unwrap_or_default();
+                // Recorre solo los vóxeles de origen (sub³) y rellena cubos.
+                for y in 0..sub {
+                    for z in 0..sub {
+                        for x in 0..sub {
+                            let l = IVec3::new(x, y, z);
+                            let m = src.get(off * sub + l);
+                            if m.is_solid() {
+                                out.fill_local(
+                                    l * factor,
+                                    l * factor + IVec3::splat(factor - 1),
+                                    m,
+                                );
+                            }
+                        }
+                    }
+                }
+                dst.put_chunk(dkey, Some(out));
+            }
+        }
+    }
+
     /// Compacta la paleta de todos los chunks (llamar al terminar de construir).
     pub fn compact(&mut self) {
+        self.chunks.retain(|_, c| !c.is_empty());
         for c in self.chunks.values_mut() {
             c.compact();
         }
@@ -134,6 +167,19 @@ impl World {
             .map(|c| c.memory_bytes())
             .sum::<usize>()
             + self.chunks.capacity() * (std::mem::size_of::<(IVec3, Chunk)>() + 1)
+    }
+
+    /// Chunk de `key`, creándolo vacío si no existe (para escribir muchos
+    /// vóxeles seguidos sin buscar el chunk cada vez). Si queda vacío,
+    /// `compact` lo quita.
+    pub fn chunk_mut(&mut self, key: IVec3) -> &mut Chunk {
+        self.chunks.entry(key).or_default()
+    }
+
+    /// Saca un chunk del mundo (para modificarlo aparte y devolverlo con
+    /// `put_chunk`).
+    pub fn take_chunk(&mut self, key: IVec3) -> Option<Chunk> {
+        self.chunks.remove(&key)
     }
 
     /// Pone (o quita, con `None`) un chunk entero.

@@ -1,10 +1,10 @@
 {
   "nombre": "Demolición: volar la planta baja de una casa de 3 pisos",
-  "suelo": { "ancho": 64, "fondo": 64 },
+  "suelo": { "ancho": 16, "fondo": 16 },
   "elementos": [
-    { "tipo": "edificio", "origen": [20, 3, 20], "ancho": 14, "fondo": 14, "pisos": 3 }
+    { "tipo": "edificio", "origen": [5, 0.75, 5], "ancho": 3.5, "fondo": 3.5, "pisos": 3 }
   ],
   "acciones": [
-    { "tipo": "explosion", "centro": [27.0, 8.0, 27.0], "radio": 10.5, "potencia": 6 }
+    { "tipo": "explosion", "centro": [6.75, 2.0, 6.75], "radio": 2.625, "potencia": 6 }
   ]
 }

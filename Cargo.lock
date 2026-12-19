@@ -1060,6 +1060,7 @@ dependencies = [
  "glam 0.33.12",
  "motor_voxel",
  "png",
+ "rayon",
  "roxmltree",
  "schemars",
  "serde",
