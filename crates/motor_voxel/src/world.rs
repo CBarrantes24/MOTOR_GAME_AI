@@ -383,6 +383,37 @@ impl World {
             .collect()
     }
 
+    /// Lo que toca a `seeds` y no tiene camino hasta la roca cae en vertical
+    /// hasta apoyarse. Nada queda en el aire. Devuelve los chunks cambiados.
+    pub fn drop_floating(&mut self, seeds: &[IVec3]) -> Vec<IVec3> {
+        let mut dirty = FxHashSet::default();
+        let mut semillas = seeds.to_vec();
+        // Una isla puede caer sobre otra que también tiene que caer (una pieza
+        // en L sobre un vóxel suelto): repetir hasta que no quede ninguna.
+        for _ in 0..16 {
+            let mut islas = self.unsupported_groups(&semillas);
+            if islas.is_empty() {
+                break;
+            }
+            // Las de abajo primero.
+            islas.sort_by_key(|g| g.iter().map(|p| p.y).min().unwrap_or(0));
+            let mut nuevas = Vec::new();
+            for g in islas {
+                let d = self.detach(g, &mut dirty);
+                if d.voxels.is_empty() {
+                    continue;
+                }
+                let (caida, cambiados) = self.settle_debris(&d);
+                dirty.extend(cambiados);
+                nuevas.extend(d.voxels.iter().map(|(p, _)| *p - IVec3::new(0, caida, 0)));
+            }
+            semillas = nuevas;
+        }
+        let mut v: Vec<IVec3> = dirty.into_iter().collect();
+        v.sort_by_key(|k| (k.y, k.z, k.x));
+        v
+    }
+
     /// Cuántos vóxeles de construcción de la caja `[min, max]` quedaron sin
     /// camino hasta la roca (flotando). Para pruebas e informes.
     pub fn floating_count(&self, min: IVec3, max: IVec3) -> usize {
@@ -398,10 +429,8 @@ impl World {
                 }
             }
         }
-        self.unsupported_groups(&semillas)
-            .iter()
-            .map(Vec::len)
-            .sum()
+        let g = self.unsupported_groups(&semillas);
+        g.iter().map(Vec::len).sum()
     }
 
     /// Grupos de vóxeles conectados a alguna semilla que no llegan a la roca

@@ -17,6 +17,11 @@ use std::collections::HashMap;
 const DT: f32 = 1.0 / 60.0;
 /// Segundos máximos de vida antes de asentar a la fuerza.
 const VIDA_MAX: f32 = 12.0;
+/// Escombros simulados a la vez. Si caen más, los más viejos se asientan ya
+/// (lo que quede en el aire baja en vertical hasta apoyarse).
+const MAX_VIVOS: usize = 128;
+/// Escombros que se pegan al mundo por cuadro, como mucho.
+const MAX_ASENTAR: usize = 16;
 /// Las velocidades de abajo se ajustaron con vóxeles de 25 cm; esto las
 /// mantiene iguales en metros con otro tamaño de vóxel.
 const E: f32 = 0.25 / VOXEL_SIZE;
@@ -62,7 +67,7 @@ impl Escombros {
     pub fn new() -> Self {
         let mut fisica = PhysicsWorld::new();
         // Unidades en vóxeles: 9,81 m/s² = 39,24 vóxeles/s².
-        fisica.gravity = Vector::new(0.0, -9.81 / VOXEL_SIZE, 0.0);
+        fisica.gravity = Vector::new(0.0, -motor_voxel::GRAVEDAD / VOXEL_SIZE, 0.0);
         fisica.integration_parameters.dt = DT;
         Self {
             fisica,
@@ -197,6 +202,20 @@ impl Escombros {
             .build();
         f.colliders.insert_with_parent(col, handle, &mut f.bodies);
 
+        if self.cuerpos.len() >= MAX_VIVOS {
+            let mut edades: Vec<(usize, f32)> = self
+                .cuerpos
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.edad <= VIDA_MAX)
+                .map(|(i, c)| (i, c.edad))
+                .collect();
+            let sobran = (self.cuerpos.len() + 1).saturating_sub(MAX_VIVOS);
+            edades.sort_by(|a, b| b.1.total_cmp(&a.1));
+            for (i, _) in edades.into_iter().take(sobran) {
+                self.cuerpos[i].edad = VIDA_MAX + 1.0;
+            }
+        }
         let id = self.siguiente_id;
         self.siguiente_id += 1;
         self.cuerpos.push(Cuerpo {
@@ -244,6 +263,7 @@ impl Escombros {
         }
 
         let mut cambiados: rustc_hash::FxHashSet<IVec3> = Default::default();
+        let mut asentados_cuadro = 0;
         let mut i = 0;
         while i < self.cuerpos.len() {
             let c = &self.cuerpos[i];
@@ -254,10 +274,12 @@ impl Escombros {
             let pose = *b.position();
             let fuera = pose.translation.y < -64.0 * E;
             let listo = b.is_sleeping() || c.quieto > 0.5 || c.edad > VIDA_MAX;
-            if !(fuera || listo) {
+            // Como mucho unos pocos asentamientos por cuadro: el resto espera.
+            if !(fuera || listo) || (!fuera && asentados_cuadro >= MAX_ASENTAR) {
                 i += 1;
                 continue;
             }
+            asentados_cuadro += 1;
             let c = self.cuerpos.swap_remove(i);
             let f = &mut self.fisica;
             f.bodies.remove(
@@ -276,12 +298,14 @@ impl Escombros {
             // Revoxelizar: cada vóxel cae en la celda que contiene su centro.
             let mut sucios = std::collections::BTreeSet::new();
             let mut puestos = 0;
+            let mut colocados = Vec::new();
             for (p, m) in &c.voxeles {
                 let centro = pose.transform_point(p.as_vec3() + Vec3::splat(0.5));
                 let celda = centro.floor().as_ivec3();
                 if !world.get(celda).is_solid() {
                     world.set(celda, *m);
                     puestos += 1;
+                    colocados.push(celda);
                     // Su chunk, y el vecino solo si el vóxel toca el borde.
                     let k = celda.div_euclid(IVec3::splat(CHUNK_SIZE));
                     let l = celda - k * CHUNK_SIZE;
@@ -298,6 +322,11 @@ impl Escombros {
                         sucios.insert((k + d).to_array());
                     }
                 }
+            }
+            // Se detuvo apoyado en otro escombro o en una esquina de su caja de
+            // choque: lo que quedó sin camino hasta el suelo baja hasta apoyarse.
+            for k in world.drop_floating(&colocados) {
+                sucios.insert(k.to_array());
             }
             let chunks: Vec<IVec3> = sucios
                 .into_iter()

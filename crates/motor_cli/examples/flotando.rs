@@ -81,6 +81,19 @@ fn main() {
             IVec3::new(b.x + r, b.y + v(40.0), b.z + r),
         );
         println!("edificio en {b}: {f} vóxeles flotando");
+        if f > 0 {
+            for y in b.y - v(2.0)..b.y + v(40.0) {
+                for z in b.z - r..b.z + r {
+                    for x in b.x - r..b.x + r {
+                        let p = IVec3::new(x, y, z);
+                        let m = w.get(p);
+                        if m.is_solid() && !m.is_ground() && w.floating_count(p, p) > 0 {
+                            println!("  {p} {m:?} abajo={:?}", w.get(p - IVec3::Y));
+                        }
+                    }
+                }
+            }
+        }
         total_flotando += f;
     }
     println!(

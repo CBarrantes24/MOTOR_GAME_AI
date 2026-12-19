@@ -106,6 +106,23 @@ impl Material {
         }
     }
 
+    /// Resistencia a compresión efectiva (MPa) de un elemento portante de
+    /// este material, ya rebajada por esbeltez y calidad de obra (construcción
+    /// informal): lo que de verdad aguanta un muro o una columna.
+    pub fn compressive_mpa(self) -> f32 {
+        match self {
+            Material::Aire => 0.0,
+            Material::Vidrio | Material::Vegetacion => 0.2,
+            Material::Madera => 4.0,
+            Material::Tierra => 0.3,
+            Material::Ladrillo => 2.0,
+            Material::Asfalto => 1.5,
+            Material::Concreto => 15.0,
+            Material::Metal => 120.0,
+            Material::RocaBase => 100.0,
+        }
+    }
+
     /// Cuánto puede volar en horizontal sin apoyo debajo (metros): una losa
     /// de concreto aguanta 6 m desde su muro, una de ladrillo 1,5 m.
     pub fn span_m(self) -> f32 {

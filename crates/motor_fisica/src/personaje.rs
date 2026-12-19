@@ -38,7 +38,7 @@ const SUBPASO: f32 = 0.4;
 impl Personaje {
     pub fn new(posicion: Vec3) -> Self {
         let v = 1.0 / VOXEL_SIZE; // vóxeles por metro
-        let gravedad = 25.0 * v; // 25 m/s², más firme que la gravedad real
+        let gravedad = motor_voxel::GRAVEDAD * v; // 9,81 m/s², como en la Tierra
         Self {
             posicion,
             velocidad: Vec3::ZERO,

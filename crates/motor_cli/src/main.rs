@@ -420,7 +420,9 @@ fn derrumbar(est: &mut Estructuras, w: &mut World) -> Derrumbe {
         let r = est.paso(w, dt);
         d.voxeles_polvo += r.destroyed.len();
         d.escombros += r.debris.len();
-        for e in &r.debris {
+        let mut piezas: Vec<_> = r.debris.iter().collect();
+        piezas.sort_by_key(|e| e.min.y);
+        for e in piezas {
             d.voxeles_en_escombros += e.voxels.len();
             w.settle_debris(e);
         }
@@ -561,6 +563,8 @@ fn perfil_derrumbe(args: &[String]) -> Result<(), String> {
         asentar: Parte,
         escombros_vivos_max: usize,
         lod_desfasado: usize,
+        /// Tras asentarse todo: vóxeles en el aire cerca de las acciones (debe ser 0).
+        voxeles_flotando: usize,
     }
     let mut p = Perfil::default();
 
@@ -593,8 +597,11 @@ fn perfil_derrumbe(args: &[String]) -> Result<(), String> {
     let n = (segundos / dt) as u32;
     for i in 0..n {
         let cuadro = Instant::now();
-        if i == 0 {
-            for a in &escena.acciones {
+        // Una acción cada 10 cuadros (como disparos seguidos), no todas juntas.
+        if i % 10 == 0
+            && let Some(a) = escena.acciones.get((i / 10) as usize)
+        {
+            {
                 let e = a.to_explosion();
                 let c = e.center;
                 let t = Instant::now();
@@ -649,6 +656,32 @@ fn perfil_derrumbe(args: &[String]) -> Result<(), String> {
         r(v);
     }
     p.peor_cuadro_ms = (p.peor_cuadro_ms * 10.0).round() / 10.0;
+    // Dejar que todo termine de caer y revisar que nada quedó en el aire.
+    let mut extra = 0.0;
+    while (esc.cantidad() > 0 || est.activo()) && extra < 30.0 {
+        if est.activo() {
+            let r = est.paso(&mut mundo, dt);
+            aplicar(r, None, &mut mundo, &mut renderer, &mut esc, &mut p);
+        }
+        let mut asentados: Vec<glam::IVec3> = Vec::new();
+        for ev in esc.paso(&mut mundo, dt) {
+            if let Evento::Asentado { chunks, .. } = ev {
+                asentados.extend(chunks);
+            }
+        }
+        asentados.sort_by_key(|k| (k.y, k.z, k.x));
+        asentados.dedup();
+        renderer.sync_chunks(&mundo, &asentados);
+        extra += dt;
+    }
+    let r = (25.0 / motor_voxel::VOXEL_SIZE) as i32;
+    for a in &escena.acciones {
+        let c = a.to_explosion().center.as_ivec3();
+        p.voxeles_flotando += mundo.floating_count(
+            glam::IVec3::new(c.x - r, (c.y - r).max(0), c.z - r),
+            glam::IVec3::new(c.x + r, c.y + r * 2, c.z + r),
+        );
+    }
     p.lod_desfasado = renderer.lod_desfase(&mundo);
     println!(
         "{}",

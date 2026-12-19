@@ -12,6 +12,10 @@
 
 mod chunk;
 pub mod estructura;
+/// Gravedad de la Tierra (m/s²): la usan el personaje, los escombros y el
+/// peso de las estructuras.
+pub const GRAVEDAD: f32 = 9.81;
+
 pub mod lod;
 mod material;
 pub mod mesh;

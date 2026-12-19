@@ -32,13 +32,18 @@ const FRANJA: i32 = (0.75 / VOXEL_SIZE) as i32;
 const APOYO: i32 = 1000;
 /// Exigencia desde la que un muro o columna empieza a agrietarse.
 const DANADA: f32 = 0.65;
+/// Factor de seguridad de la cuenta peso contra resistencia.
+const SEGURIDAD: f32 = 3.0;
 /// Cada tantos metros de construcción encima, el vuelo admisible baja a la mitad,
 /// a un tercio, etc.
 const METROS_POR_VUELO: f32 = 0.5;
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Capa {
+    /// Fuerza que aguantan los vóxeles portantes de la capa (N):
+    /// resistencia del material × área de cada vóxel.
     capacidad: f32,
+    /// Peso de todo lo que hay de esta capa hacia arriba (N): masa × 9,81.
     carga: f32,
     alto_encima_m: f32,
 }
@@ -94,6 +99,7 @@ fn medir(w: &World, z: IVec2) -> Medida {
     let (x0, z0) = (z.x * ZONA, z.y * ZONA);
     let cs = crate::CHUNK_SIZE;
     let vol = VOXEL_SIZE * VOXEL_SIZE * VOXEL_SIZE;
+    let area = VOXEL_SIZE * VOXEL_SIZE;
     // Recorrer chunk por chunk (de abajo hacia arriba) en vez de buscar cada
     // vóxel en el mapa de chunks: es lo que más tiempo se llevaba.
     let (kx0, kx1) = (x0.div_euclid(cs), (x0 + ZONA - 1).div_euclid(cs));
@@ -143,9 +149,9 @@ fn medir(w: &World, z: IVec2) -> Medida {
                             let c = ((base.x + lx - x0) + ZONA * (base.z + lz - z0)) as usize;
                             let m = ch.get(IVec3::new(lx, ly, lz));
                             if m.is_solid() && !m.is_ground() {
-                                masa[k_y] += m.density() * vol;
+                                masa[k_y] += m.density() * vol * crate::GRAVEDAD;
                                 if abajo[c].is_solid() {
-                                    cap[k_y] += m.strength();
+                                    cap[k_y] += m.compressive_mpa() * 1.0e6 * area;
                                 }
                                 ymin = ymin.min(y);
                                 ymax = ymax.max(y);
@@ -188,7 +194,8 @@ fn factor(alto_encima_m: f32) -> f32 {
 /// Peor capa de la zona: (y, exigencia). Exigencia > 1 = colapsa;
 /// entre [`DANADA`] y 1 = dañada.
 fn peor_capa(actual: &Medida, refm: &Medida, mult: f32) -> Option<(i32, f32)> {
-    let masa_min = 50.0 * VOXEL_SIZE.powi(3) * 2000.0;
+    // Peso mínimo (N) para juzgar una capa: unos 50 vóxeles de 25 cm de ladrillo.
+    let masa_min = 50.0 * 0.25f32.powi(3) * 2000.0 * crate::GRAVEDAD;
     let mut peor: Option<(i32, f32)> = None;
     for (k, r) in refm.capas.iter().enumerate() {
         let y = refm.y0 + k as i32;
@@ -211,7 +218,12 @@ fn peor_capa(actual: &Medida, refm: &Medida, mult: f32) -> Option<(i32, f32)> {
         if a.carga <= masa_min * 0.5 {
             continue;
         }
-        let exigencia = ratio_carga / (ratio_cap * factor(r.alto_encima_m)).max(1e-6);
+        // Dos criterios, gana el peor: cuánto perdió respecto a como estaba
+        // (redistribución), y la cuenta directa peso contra resistencia, con
+        // un factor de seguridad de 3.
+        let relativa = ratio_carga / (ratio_cap * factor(r.alto_encima_m)).max(1e-6);
+        let absoluta = a.carga.min(r.carga) * mult * SEGURIDAD / a.capacidad.max(1.0);
+        let exigencia = relativa.max(absoluta);
         if peor.is_none_or(|(_, e)| exigencia > e) {
             peor = Some((y, exigencia));
         }
@@ -440,12 +452,6 @@ impl Estructuras {
         dirty: &mut FxHashSet<IVec3>,
     ) {
         self.colapsos += 1;
-        if std::env::var("DBG").is_ok() {
-            eprintln!(
-                "COLAPSO {z} y={y} mult={:?}",
-                self.zonas.get(&z).map(|e| e.multiplicador)
-            );
-        }
         // Vecinas: guardar su referencia antes de tocar nada.
         let vecinas = [IVec2::X, IVec2::NEG_X, IVec2::Y, IVec2::NEG_Y].map(|d| z + d);
         for v in vecinas {
@@ -459,7 +465,8 @@ impl Estructuras {
             .zonas
             .get(&z)
             .map(|e| e.referencia.y0 + e.referencia.capas.len() as i32)
-            .unwrap_or(y + FRANJA);
+            .unwrap_or(y + FRANJA)
+            .max(y + FRANJA);
         let rmin = IVec3::new(x0 - vuelo, y, z0 - vuelo);
         let rmax = IVec3::new(x0 + ZONA + vuelo - 1, top + 1, z0 + ZONA + vuelo - 1);
         let mut rejilla = Rejilla::new(w, rmin, rmax);
@@ -588,10 +595,40 @@ fn fragmentar(piezas: Vec<Vec<IVec3>>) -> Vec<Vec<IVec3>> {
         }
         let mut celdas: Vec<_> = por_celda.into_iter().collect();
         celdas.sort_by_key(|(c, _)| (c.y, c.z, c.x));
-        fragmentos.extend(celdas.into_iter().map(|(_, v)| v));
+        // Cada fragmento debe ser una sola pieza unida: lo que dentro de la
+        // celda solo se unía por fuera de ella va por separado.
+        for (_, v) in celdas {
+            fragmentos.extend(componentes(v));
+        }
     }
     fragmentos.sort_by_key(|f| f.iter().map(|q| q.y).min().unwrap_or(0));
     fragmentos
+}
+
+/// Separa un conjunto de vóxeles en piezas conectadas (por caras).
+fn componentes(voxeles: Vec<IVec3>) -> Vec<Vec<IVec3>> {
+    let conjunto: FxHashSet<IVec3> = voxeles.iter().copied().collect();
+    let mut vistos: FxHashSet<IVec3> = FxHashSet::default();
+    let mut piezas = Vec::new();
+    for p in voxeles {
+        if !vistos.insert(p) {
+            continue;
+        }
+        let mut pieza = vec![p];
+        let mut i = 0;
+        while i < pieza.len() {
+            let q = pieza[i];
+            i += 1;
+            for n in NEIGHBORS {
+                let r = q + n;
+                if conjunto.contains(&r) && vistos.insert(r) {
+                    pieza.push(r);
+                }
+            }
+        }
+        piezas.push(pieza);
+    }
+    piezas
 }
 
 /// Suelta (en fragmentos) las islas sin camino al suelo que tocan las semillas.
@@ -670,7 +707,7 @@ struct Rejilla {
 
 impl Rejilla {
     fn new(w: &World, min: IVec3, max: IVec3) -> Self {
-        let dim = (max - min + IVec3::splat(CELDA)) / CELDA;
+        let dim = ((max - min + IVec3::splat(CELDA)) / CELDA).max(IVec3::ONE);
         let n = (dim.x * dim.y * dim.z) as usize;
         let mut r = Rejilla {
             min,
@@ -1179,5 +1216,23 @@ mod tests {
             "la losa quedó flotando"
         );
         assert!(!out.debris.is_empty(), "la losa cae");
+    }
+
+    #[test]
+    fn cada_fragmento_es_una_sola_pieza() {
+        // Una "U" grande: dentro de una celda de 1,5 m sus dos brazos solo se
+        // unen por fuera de la celda.
+        let c = (1.5 / VOXEL_SIZE) as i32;
+        let mut u = Vec::new();
+        for y in 0..c * 2 {
+            u.push(IVec3::new(0, y, 0));
+            u.push(IVec3::new(c - 2, y, 0));
+        }
+        for x in 0..c - 1 {
+            u.push(IVec3::new(x, c * 2, 0));
+        }
+        for f in fragmentar(vec![u]) {
+            assert_eq!(componentes(f.clone()).len(), 1, "fragmento partido en dos");
+        }
     }
 }
