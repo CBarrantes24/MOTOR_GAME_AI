@@ -77,6 +77,7 @@ fn rendimiento(args: &[String]) -> Result<(), String> {
     let t = Instant::now();
     let (mundo, inicio) = escena.construir_con_inicio();
     let construir = ms(t);
+    let memoria_mb = (mundo.memory_bytes() as f64 / 1048576.0).round();
     let s = motor_voxel::VOXEL_SIZE;
     let ojo = match inicio {
         Some(p) => glam::Vec3::new(p[0] * s, (p[1] + 6.4) * s, p[2] * s),
@@ -120,6 +121,7 @@ fn rendimiento(args: &[String]) -> Result<(), String> {
         "ok": true,
         "gpu": r.adapter,
         "construir_ms": construir,
+        "memoria_voxeles_mb": memoria_mb,
         "chunks_cargados": r.chunks_cargados,
         "triangulos_cargados": r.triangulos_cargados,
         "camara_m": ojo.to_array(),

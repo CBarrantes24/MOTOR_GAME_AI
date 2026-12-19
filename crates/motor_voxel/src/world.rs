@@ -120,6 +120,22 @@ impl World {
         }
     }
 
+    /// Compacta la paleta de todos los chunks (llamar al terminar de construir).
+    pub fn compact(&mut self) {
+        for c in self.chunks.values_mut() {
+            c.compact();
+        }
+    }
+
+    /// Memoria que ocupan los vóxeles (bytes, aprox.).
+    pub fn memory_bytes(&self) -> usize {
+        self.chunks
+            .values()
+            .map(|c| c.memory_bytes())
+            .sum::<usize>()
+            + self.chunks.capacity() * (std::mem::size_of::<(IVec3, Chunk)>() + 1)
+    }
+
     /// Pone (o quita, con `None`) un chunk entero.
     pub fn put_chunk(&mut self, key: IVec3, chunk: Option<Chunk>) {
         match chunk {

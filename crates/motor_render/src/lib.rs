@@ -128,7 +128,27 @@ impl GpuMesh {
     }
 }
 
+/// Niveles de detalle: 0 (completo) y 3 más, cada uno a mitad de resolución.
+const NIVELES: usize = 4;
+/// Cuadros que una malla que ya no hace falta se guarda antes de liberarla.
+const GRACIA: u64 = 90;
+
+/// Un nivel de detalle: su mundo (salvo el 0, que es el del juego) y las
+/// mallas que están en la GPU ahora.
+#[derive(Default)]
+struct Nivel {
+    world: World,
+    meshes: FxHashMap<IVec3, (GpuMesh, u64)>,
+    /// Ya mallados sin caras visibles (último cuadro en que hicieron falta).
+    vacios: FxHashMap<IVec3, u64>,
+}
+
 /// Dibuja el mundo de vóxeles.
+///
+/// Streaming: cada cuadro, [`Renderer::stream`] elige qué pedazos dibujar
+/// (detalle completo cerca, cada vez más gruesos lejos, nada tras la niebla),
+/// malla los que falten dentro de un presupuesto y libera los que ya no se
+/// usan. Así la memoria de GPU no depende del tamaño del mapa.
 pub struct Renderer {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
@@ -139,12 +159,16 @@ pub struct Renderer {
     model_layout: wgpu::BindGroupLayout,
     /// Transformación identidad compartida por todos los chunks.
     identity_group: wgpu::BindGroup,
-    chunks: FxHashMap<IVec3, GpuMesh>,
-    /// Mundo a mitad de resolución y sus mallas, para lo lejano.
-    lod_world: World,
-    lod: FxHashMap<IVec3, GpuMesh>,
-    /// Desde esta distancia (m) se dibuja la versión LOD. `f32::INFINITY` la apaga.
+    /// Nivel 0 = resolución completa; nivel n = vóxeles 2^n veces más grandes.
+    levels: Vec<Nivel>,
+    /// Lo que toca dibujar según la última llamada a [`Renderer::stream`].
+    draw_list: Vec<(usize, IVec3)>,
+    frame: u64,
+    /// El nivel n se usa desde `lod_distance * 2^(n-1)` metros. `f32::INFINITY`
+    /// apaga el LOD.
     pub lod_distance: f32,
+    /// Chunks que se pueden mallar por cuadro (el resto espera al siguiente).
+    pub stream_budget: usize,
     depth: Option<(wgpu::TextureView, u32, u32)>,
 }
 
@@ -254,10 +278,11 @@ impl Renderer {
             globals_group,
             model_layout,
             identity_group,
-            chunks: FxHashMap::default(),
-            lod_world: World::new(),
-            lod: FxHashMap::default(),
-            lod_distance: 64.0,
+            levels: (0..NIVELES).map(|_| Nivel::default()).collect(),
+            draw_list: Vec::new(),
+            frame: 0,
+            lod_distance: 48.0,
+            stream_budget: 192,
             depth: None,
         }
     }
@@ -349,112 +374,214 @@ impl Renderer {
         self.sync_chunks(world, &[key]);
     }
 
-    /// Malla todos los chunks del mundo (y su versión LOD), en paralelo en
-    /// todos los núcleos.
+    /// Prepara un mundo nuevo: calcula los niveles de detalle y suelta todas
+    /// las mallas. Las mallas se crean después, a medida que hacen falta,
+    /// con [`Renderer::stream`].
     pub fn sync_all(&mut self, world: &World) {
-        use rayon::prelude::*;
-        self.chunks.clear();
-        let meshes: Vec<(IVec3, ChunkMesh)> = world
-            .chunk_keys()
-            .into_par_iter()
-            .map(|k| (k, motor_voxel::mesh::mesh_chunk(world, k)))
-            .collect();
-        for (k, m) in meshes {
-            if let Some(g) = self.upload(&m) {
-                self.chunks.insert(k, g);
-            }
+        for n in &mut self.levels {
+            n.meshes.clear();
+            n.vacios.clear();
+            n.world = World::new();
         }
-        let mut regions: Vec<IVec3> = world.chunk_keys().into_iter().map(lod::region_of).collect();
-        regions.sort_by_key(|k| (k.y, k.z, k.x));
-        regions.dedup();
-        self.lod_world = World::new();
-        self.lod.clear();
-        self.update_lod(world, &regions, false);
+        self.draw_list.clear();
+        for n in 1..NIVELES {
+            let src = if n == 1 {
+                world
+            } else {
+                &self.levels[n - 1].world
+            };
+            let mut regiones: Vec<IVec3> =
+                src.chunk_keys().into_iter().map(lod::region_of).collect();
+            regiones.dedup();
+            regiones.sort_by_key(|k| (k.y, k.z, k.x));
+            regiones.dedup();
+            let dst = build_regions(src, &regiones);
+            self.levels[n].world = dst;
+        }
     }
 
-    /// Recalcula regiones LOD y sus mallas. Con `vecinas`, también vuelve a
-    /// mallar las regiones de al lado (sus caras del borde pueden cambiar).
-    fn update_lod(&mut self, world: &World, regions: &[IVec3], vecinas: bool) {
-        use rayon::prelude::*;
-        let datos: Vec<(IVec3, Option<motor_voxel::Chunk>)> = regions
-            .par_iter()
-            .map(|r| (*r, lod::lod_chunk(world, *r)))
-            .collect();
-        for (r, c) in datos {
-            self.lod_world.put_chunk(r, c);
-        }
-        let mut remallar: Vec<IVec3> = regions.to_vec();
-        if vecinas {
-            for r in regions {
-                for d in [
-                    IVec3::X,
-                    IVec3::NEG_X,
-                    IVec3::Y,
-                    IVec3::NEG_Y,
-                    IVec3::Z,
-                    IVec3::NEG_Z,
-                ] {
-                    remallar.push(*r + d);
+    /// Vuelve a mallar chunks que cambiaron (y actualiza sus niveles de detalle).
+    pub fn sync_chunks(&mut self, world: &World, keys: &[IVec3]) {
+        let mut cambiados: Vec<IVec3> = keys.to_vec();
+        for n in 0..NIVELES {
+            if n > 0 {
+                let mut regiones: Vec<IVec3> =
+                    cambiados.iter().map(|k| lod::region_of(*k)).collect();
+                regiones.sort_by_key(|k| (k.y, k.z, k.x));
+                regiones.dedup();
+                let src = if n == 1 {
+                    world
+                } else {
+                    &self.levels[n - 1].world
+                };
+                let nuevos: Vec<(IVec3, Option<motor_voxel::Chunk>)> = {
+                    use rayon::prelude::*;
+                    regiones
+                        .par_iter()
+                        .map(|r| (*r, lod::lod_chunk(src, *r)))
+                        .collect()
+                };
+                for (r, c) in nuevos {
+                    self.levels[n].world.put_chunk(r, c);
                 }
+                cambiados = regiones;
             }
-            remallar.sort_by_key(|k| (k.y, k.z, k.x));
-            remallar.dedup();
-        }
-        let lod_world = &self.lod_world;
-        let meshes: Vec<(IVec3, ChunkMesh)> = remallar
-            .par_iter()
-            .map(|k| {
-                let mut m = motor_voxel::mesh::mesh_chunk(lod_world, *k);
-                // Vóxeles LOD de 2× tamaño.
-                for p in &mut m.positions {
-                    for c in p.iter_mut() {
-                        *c *= 2.0;
+            // Remallar los cargados que cambiaron y sus vecinos (caras del borde).
+            let mut afectados: Vec<IVec3> = Vec::new();
+            for k in &cambiados {
+                afectados.push(*k);
+                if n > 0 {
+                    for d in [
+                        IVec3::X,
+                        IVec3::NEG_X,
+                        IVec3::Y,
+                        IVec3::NEG_Y,
+                        IVec3::Z,
+                        IVec3::NEG_Z,
+                    ] {
+                        afectados.push(*k + d);
                     }
                 }
-                (*k, m)
-            })
-            .collect();
-        for (k, m) in meshes {
-            match self.upload(&m) {
-                Some(g) => {
-                    self.lod.insert(k, g);
-                }
-                None => {
-                    self.lod.remove(&k);
+            }
+            afectados.sort_by_key(|k| (k.y, k.z, k.x));
+            afectados.dedup();
+            let nivel = &mut self.levels[n];
+            let cargados: Vec<IVec3> = afectados
+                .into_iter()
+                .filter(|k| nivel.meshes.contains_key(k) || nivel.vacios.contains_key(k) || n == 0)
+                .collect();
+            for k in &cargados {
+                nivel.vacios.remove(k);
+            }
+            let src = if n == 0 { world } else { &self.levels[n].world };
+            let mallas = mesh_level(src, n, &cargados);
+            let frame = self.frame;
+            for (k, m) in mallas {
+                match self.upload(&m) {
+                    Some(g) => {
+                        self.levels[n].meshes.insert(k, (g, frame));
+                    }
+                    None => {
+                        self.levels[n].meshes.remove(&k);
+                    }
                 }
             }
         }
     }
 
-    /// Vuelve a mallar varios chunks en paralelo (y sus regiones LOD).
-    pub fn sync_chunks(&mut self, world: &World, keys: &[IVec3]) {
-        use rayon::prelude::*;
-        let meshes: Vec<(IVec3, ChunkMesh)> = keys
-            .par_iter()
-            .map(|k| (*k, motor_voxel::mesh::mesh_chunk(world, *k)))
-            .collect();
-        for (k, m) in meshes {
-            match self.upload(&m) {
-                Some(g) => {
-                    self.chunks.insert(k, g);
+    /// Lado de un nodo de nivel `n`, en metros.
+    fn lado(n: usize) -> f32 {
+        CHUNK_SIZE as f32 * VOXEL_SIZE * (1u32 << n) as f32
+    }
+
+    fn distancia(eye: Vec3, n: usize, k: IVec3) -> f32 {
+        let l = Self::lado(n);
+        let min = k.as_vec3() * l;
+        eye.clamp(min, min + Vec3::splat(l)).distance(eye)
+    }
+
+    /// Elige qué dibujar desde `camera` y malla lo que falte (hasta
+    /// `stream_budget` chunks; `usize::MAX` = todo lo necesario ya).
+    pub fn stream(&mut self, world: &World, camera: &Camera) {
+        self.stream_with_budget(world, camera, self.stream_budget);
+    }
+
+    pub fn stream_with_budget(&mut self, world: &World, camera: &Camera, budget: usize) {
+        self.frame += 1;
+        let frame = self.frame;
+        let eye = camera.position;
+        let lejos = self.atmosphere.fog_end;
+        let lod = self.lod_distance;
+        let top = if lod.is_finite() { NIVELES - 1 } else { 0 };
+        // ¿Hay que partir este nodo en sus 8 hijos?
+        let partir = |n: usize, k: IVec3| {
+            n > 0 && Self::distancia(eye, n, k) < lod * (1u32 << (n - 1)) as f32
+        };
+        let existe = |n: usize, k: IVec3| {
+            if n == 0 {
+                world.chunk(k).is_some()
+            } else {
+                self.levels[n].world.chunk(k).is_some()
+            }
+        };
+        let mut lista = Vec::new();
+        let mut pila: Vec<(usize, IVec3)> = if top == 0 {
+            world.chunk_keys().into_iter().map(|k| (0, k)).collect()
+        } else {
+            self.levels[top]
+                .world
+                .chunk_keys()
+                .into_iter()
+                .map(|k| (top, k))
+                .collect()
+        };
+        while let Some((n, k)) = pila.pop() {
+            if Self::distancia(eye, n, k) > lejos {
+                continue;
+            }
+            if partir(n, k) {
+                for o in 0..8 {
+                    let h = k * 2 + IVec3::new(o & 1, (o >> 1) & 1, (o >> 2) & 1);
+                    if existe(n - 1, h) {
+                        pila.push((n - 1, h));
+                    }
                 }
-                None => {
-                    self.chunks.remove(&k);
+            } else {
+                lista.push((n, k));
+            }
+        }
+        // Marcar los que ya están y juntar los que faltan.
+        let mut faltan: Vec<(f32, usize, IVec3)> = Vec::new();
+        for &(n, k) in &lista {
+            let nivel = &mut self.levels[n];
+            if let Some(m) = nivel.meshes.get_mut(&k) {
+                m.1 = frame;
+            } else if let Some(v) = nivel.vacios.get_mut(&k) {
+                *v = frame;
+            } else {
+                faltan.push((Self::distancia(eye, n, k), n, k));
+            }
+        }
+        faltan.sort_by(|a, b| a.0.total_cmp(&b.0));
+        faltan.truncate(budget);
+        for n in 0..NIVELES {
+            let keys: Vec<IVec3> = faltan.iter().filter(|f| f.1 == n).map(|f| f.2).collect();
+            if keys.is_empty() {
+                continue;
+            }
+            let src = if n == 0 { world } else { &self.levels[n].world };
+            let mallas = mesh_level(src, n, &keys);
+            for (k, m) in mallas {
+                match self.upload(&m) {
+                    Some(g) => {
+                        self.levels[n].meshes.insert(k, (g, frame));
+                    }
+                    None => {
+                        self.levels[n].vacios.insert(k, frame);
+                    }
                 }
             }
         }
-        let mut regions: Vec<IVec3> = keys.iter().map(|k| lod::region_of(*k)).collect();
-        regions.sort_by_key(|k| (k.y, k.z, k.x));
-        regions.dedup();
-        self.update_lod(world, &regions, true);
+        // Liberar lo que hace rato no se usa.
+        for nivel in &mut self.levels {
+            nivel.meshes.retain(|_, (_, f)| frame - *f <= GRACIA);
+            nivel.vacios.retain(|_, f| frame - *f <= GRACIA * 4);
+        }
+        self.draw_list = lista;
     }
 
-    /// Triángulos de los chunks cargados.
+    /// Triángulos de las mallas que están en la GPU.
     pub fn triangle_count(&self) -> u64 {
-        self.chunks
-            .values()
-            .map(|m| m.triangle_count() as u64)
+        self.levels
+            .iter()
+            .flat_map(|n| n.meshes.values())
+            .map(|(m, _)| m.triangle_count() as u64)
             .sum()
+    }
+
+    /// Mallas que están en la GPU ahora.
+    pub fn loaded_meshes(&self) -> usize {
+        self.levels.iter().map(|n| n.meshes.len()).sum()
     }
 
     fn depth_view(&mut self, width: u32, height: u32) -> wgpu::TextureView {
@@ -543,27 +670,13 @@ impl Renderer {
             // Chunks: solo los que caen dentro de la cámara y antes de que la
             // niebla los tape del todo. Todos comparten la transformación.
             pass.set_bind_group(1, &self.identity_group, &[]);
-            let lado = CHUNK_SIZE as f32 * VOXEL_SIZE;
-            // Una región (2×2×2 chunks) lejana se dibuja con su malla LOD.
-            let lejos = |r: IVec3| {
-                let min = r.as_vec3() * lado * 2.0;
-                let cerca = camera.position.clamp(min, min + Vec3::splat(lado * 2.0));
-                cerca.distance(camera.position) > self.lod_distance
-            };
-            for (r, m) in &self.lod {
-                let min = r.as_vec3() * lado * 2.0;
-                if !lejos(*r) || !frustum.visible(min, min + Vec3::splat(lado * 2.0)) {
+            for &(n, k) in &self.draw_list {
+                let Some((m, _)) = self.levels[n].meshes.get(&k) else {
                     continue;
-                }
-                pass.set_vertex_buffer(0, m.vertices.slice(..));
-                pass.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..m.index_count, 0, 0..1);
-                stats.draws += 1;
-                stats.triangles += m.index_count as u64 / 3;
-            }
-            for (k, m) in &self.chunks {
-                let min = k.as_vec3() * lado;
-                if lejos(lod::region_of(*k)) || !frustum.visible(min, min + Vec3::splat(lado)) {
+                };
+                let l = Self::lado(n);
+                let min = k.as_vec3() * l;
+                if !frustum.visible(min, min + Vec3::splat(l)) {
                     continue;
                 }
                 pass.set_vertex_buffer(0, m.vertices.slice(..));
@@ -587,6 +700,39 @@ impl Renderer {
         self.queue.submit([encoder.finish()]);
         stats
     }
+}
+
+/// Calcula en paralelo los chunks LOD de `regiones` a partir de `src`.
+fn build_regions(src: &World, regiones: &[IVec3]) -> World {
+    use rayon::prelude::*;
+    let datos: Vec<(IVec3, Option<motor_voxel::Chunk>)> = regiones
+        .par_iter()
+        .map(|r| (*r, lod::lod_chunk(src, *r)))
+        .collect();
+    let mut w = World::new();
+    for (r, c) in datos {
+        w.put_chunk(r, c);
+    }
+    w
+}
+
+/// Malla en paralelo chunks del nivel `n` (posiciones escaladas a metros).
+fn mesh_level(src: &World, n: usize, keys: &[IVec3]) -> Vec<(IVec3, ChunkMesh)> {
+    use rayon::prelude::*;
+    let escala = (1u32 << n) as f32;
+    keys.par_iter()
+        .map(|k| {
+            let mut m = motor_voxel::mesh::mesh_chunk(src, *k);
+            if n > 0 {
+                for p in &mut m.positions {
+                    for c in p.iter_mut() {
+                        *c *= escala;
+                    }
+                }
+            }
+            (*k, m)
+        })
+        .collect()
 }
 
 /// Planos de la vista (normales hacia dentro) y distancia máxima, para
@@ -693,7 +839,8 @@ pub fn benchmark(
     };
     let mut vistas = Vec::new();
     for cam in cameras {
-        // Un cuadro de calentamiento.
+        // Cargar lo que se ve desde aquí y un cuadro de calentamiento.
+        renderer.stream_with_budget(world, cam, usize::MAX);
         renderer.render(&view, width, height, cam, &[]);
         esperar()?;
         let (mut cpu, mut total) = (0.0, 0.0);
@@ -710,7 +857,7 @@ pub fn benchmark(
     }
     Ok(BenchResult {
         adapter: adapter.get_info().name,
-        chunks_cargados: renderer.chunks.len(),
+        chunks_cargados: renderer.loaded_meshes(),
         triangulos_cargados: renderer.triangle_count(),
         vistas,
     })
@@ -757,6 +904,7 @@ pub fn capture_with(
     let mut renderer = Renderer::new(device.clone(), queue.clone(), format);
     renderer.atmosphere = atmosphere;
     renderer.sync_all(world);
+    renderer.stream_with_budget(world, camera, usize::MAX);
     let target = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("captura"),
         size: wgpu::Extent3d {

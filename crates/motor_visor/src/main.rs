@@ -114,10 +114,10 @@ impl App {
         let t = Instant::now();
         renderer.sync_all(&mundo);
         println!(
-            "Escena \"{}\": {} vóxeles, {} triángulos, mallada en {:.0} ms. GPU: {}",
+            "Escena \"{}\": {} vóxeles ({} MB), niveles de detalle en {:.0} ms. GPU: {}",
             self.escena.nombre,
             mundo.solid_count(),
-            renderer.triangle_count(),
+            mundo.memory_bytes() / 1_048_576,
             t.elapsed().as_secs_f64() * 1000.0,
             adapter.get_info().name
         );
@@ -318,6 +318,8 @@ impl Estado {
         };
         let view = frame.texture.create_view(&Default::default());
         let extra: Vec<&GpuMesh> = self.mallas_escombros.values().collect();
+        // Streaming: cargar lo que se ve desde aquí y soltar lo lejano.
+        self.renderer.stream(&self.mundo, &self.camara);
         let stats = self.renderer.render(
             &view,
             self.config.width,

@@ -307,6 +307,7 @@ impl Escena {
                 },
             }
         }
+        w.compact();
         (w, inicio)
     }
 }
