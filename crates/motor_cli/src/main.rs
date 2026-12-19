@@ -131,6 +131,9 @@ fn mapa_descargar(args: &[String]) -> Result<(), String> {
         "escena": ruta,
         "resumen": resumen,
         "tamano_voxeles": [ancho, fondo],
+        "aviso": (ancho.max(fondo) > 4096).then_some(
+            "mapa grande (más de 1 km): necesita unos 1,5 GB de RAM; si el visor va lento, pon \"escala_horizontal\": 2 en escena.json"
+        ),
         "tiempo_ms": ms(t),
         "atribucion": "Datos © colaboradores de OpenStreetMap (ODbL); relieve: Mapzen Terrain Tiles (AWS Open Data)",
     }))

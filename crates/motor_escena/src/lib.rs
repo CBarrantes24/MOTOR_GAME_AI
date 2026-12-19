@@ -163,7 +163,7 @@ impl Accion {
 }
 
 /// Límite de seguridad para que una escena no pida memoria absurda.
-pub const MAX_LADO: u32 = 4096;
+pub const MAX_LADO: u32 = 10240;
 
 impl Escena {
     pub fn from_json(texto: &str) -> Result<Escena, String> {
