@@ -9,3 +9,4 @@ license.workspace = true
 motor_voxel.workspace = true
 glam.workspace = true
 rapier3d.workspace = true
+rustc-hash.workspace = true

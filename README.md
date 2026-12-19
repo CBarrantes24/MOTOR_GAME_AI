@@ -66,6 +66,7 @@ Las explosiones pasan por `Estructuras::explotar` y luego `Estructuras::paso(mun
 - Si un muro o columna queda **exigido** (más de ~70 % de lo que aguanta) se **agrieta**: va perdiendo vóxeles poco a poco durante unos segundos y puede estabilizarse o empeorar.
 - Si queda **sobrecargado**, ese nivel se **desmorona**: la franja se vuelve polvo, lo que se queda sin apoyo cae partido en fragmentos de ~1,5 m, y su carga pasa a los tramos vecinos, que se vuelven a evaluar (derrumbe progresivo).
 - Las losas y vigas pueden **volar** (quedar en voladizo) según el material (concreto 6 m, metal 10 m, madera 3 m, ladrillo 1,5 m), y mucho menos si tienen pisos encima.
+- Para que no se caigan los FPS: el apoyo se calcula por celdas de ~25 cm, las zonas se leen chunk por chunk, cada cuadro tiene un presupuesto (un colapso o unas pocas grietas), los escombros usan colisionadores en caja y los chunks donde caen se remallan una sola vez por cuadro. `motor derrumbe <escena.json>` mide, sin ventana, cuánto cuesta cada cuadro de un derrumbe.
 - `motor simular` informa el derrumbe (`derrumbe.colapsos`, polvo, escombros, segundos de juego) y `motor captura --con-acciones` lo incluye. Ejemplo: `ejemplos/columna.json`.
 
 ### Mapas reales (OpenStreetMap)

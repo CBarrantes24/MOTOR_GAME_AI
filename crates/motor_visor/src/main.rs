@@ -311,16 +311,23 @@ impl Estado {
         }
 
         // Escombros: simular, mover sus mallas y pegar al mundo los que se detienen.
+        let mut asentados: Vec<glam::IVec3> = Vec::new();
         for ev in self.escombros.paso(&mut self.mundo, dt) {
             match ev {
                 Evento::Asentado { id, chunks, .. } => {
                     self.mallas_escombros.remove(&id);
-                    self.renderer.sync_chunks(&self.mundo, &chunks);
+                    asentados.extend(chunks);
                 }
                 Evento::Perdido { id } => {
                     self.mallas_escombros.remove(&id);
                 }
             }
+        }
+        // Remallar una sola vez por cuadro los chunks donde cayeron escombros.
+        if !asentados.is_empty() {
+            asentados.sort_by_key(|k| (k.y, k.z, k.x));
+            asentados.dedup();
+            self.renderer.sync_chunks(&self.mundo, &asentados);
         }
         for (id, malla) in &self.mallas_escombros {
             if let Some(m) = self.escombros.transformacion_metros(*id) {

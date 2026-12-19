@@ -1024,12 +1024,14 @@ version = "0.1.0"
 dependencies = [
  "glam 0.33.12",
  "motor_escena",
+ "motor_fisica",
  "motor_mapa",
  "motor_render",
  "motor_voxel",
  "schemars",
  "serde",
  "serde_json",
+ "wgpu",
 ]
 
 [[package]]
@@ -1051,6 +1053,7 @@ dependencies = [
  "glam 0.33.12",
  "motor_voxel",
  "rapier3d",
+ "rustc-hash 2.1.5",
 ]
 
 [[package]]

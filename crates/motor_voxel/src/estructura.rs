@@ -30,6 +30,8 @@ const ZONA: i32 = (3.0 / VOXEL_SIZE) as i32;
 const FRANJA: i32 = (0.75 / VOXEL_SIZE) as i32;
 /// Valor máximo de apoyo en la propagación de voladizos.
 const APOYO: i32 = 1000;
+/// Exigencia desde la que un muro o columna empieza a agrietarse.
+const DANADA: f32 = 0.65;
 /// Cada tantos metros de construcción encima, el vuelo admisible baja a la mitad,
 /// a un tercio, etc.
 const METROS_POR_VUELO: f32 = 0.5;
@@ -53,6 +55,9 @@ struct ZonaEstado {
     referencia: Medida,
     /// Carga extra que le pasaron las vecinas al colapsar (1 = nada).
     multiplicador: f32,
+    /// Lo que aporta cada vecina colapsada: se reemplaza (no se suma) si esa
+    /// vecina vuelve a ceder, para que la carga no crezca sin límite.
+    aportes: FxHashMap<IVec2, f32>,
     inactiva: f32,
 }
 
@@ -87,81 +92,85 @@ fn zona_de(p: IVec3) -> IVec2 {
 
 fn medir(w: &World, z: IVec2) -> Medida {
     let (x0, z0) = (z.x * ZONA, z.y * ZONA);
-    // Altura de lo construido en la zona: buscar por chunks sería más
-    // rápido, pero las zonas son chicas.
-    let mut columnas: Vec<(i32, i32)> = Vec::new();
-    let (mut ymin, mut ymax) = (i32::MAX, i32::MIN);
-    for dz in 0..ZONA {
-        for dx in 0..ZONA {
-            let (x, zz) = (x0 + dx, z0 + dz);
-            columnas.push((x, zz));
+    let cs = crate::CHUNK_SIZE;
+    let vol = VOXEL_SIZE * VOXEL_SIZE * VOXEL_SIZE;
+    // Recorrer chunk por chunk (de abajo hacia arriba) en vez de buscar cada
+    // vóxel en el mapa de chunks: es lo que más tiempo se llevaba.
+    let (kx0, kx1) = (x0.div_euclid(cs), (x0 + ZONA - 1).div_euclid(cs));
+    let (kz0, kz1) = (z0.div_euclid(cs), (z0 + ZONA - 1).div_euclid(cs));
+    let mut cys: Vec<i32> = Vec::new();
+    for kz in kz0..=kz1 {
+        for kx in kx0..=kx1 {
+            cys.extend(chunks_columna(w, kx, kz));
         }
     }
-    // Rango vertical: desde el terreno más bajo hasta lo más alto construido.
-    let mut tops = Vec::with_capacity(columnas.len());
-    let cs = crate::CHUNK_SIZE;
-    let mut cache: FxHashMap<(i32, i32), Vec<i32>> = FxHashMap::default();
-    for &(x, zz) in &columnas {
-        let key = (x.div_euclid(cs), zz.div_euclid(cs));
-        let cys = cache
-            .entry(key)
-            .or_insert_with(|| chunks_columna(w, key.0, key.1));
-        let (lo, hi) = rango_columna(w, x, zz, cys);
-        if lo <= hi {
-            ymin = ymin.min(lo);
-            ymax = ymax.max(hi);
+    cys.sort_unstable();
+    cys.dedup();
+    let (Some(&c_lo), Some(&c_hi)) = (cys.first(), cys.last()) else {
+        return Medida::default();
+    };
+    let base_y = c_lo * cs;
+    let alto = ((c_hi - c_lo + 1) * cs) as usize;
+    let mut masa = vec![0.0f32; alto];
+    let mut cap = vec![0.0f32; alto];
+    let (mut ymin, mut ymax) = (i32::MAX, i32::MIN);
+    // Material de la celda de abajo, por columna (x, z) de la zona.
+    let mut abajo = vec![Material::Aire; (ZONA * ZONA) as usize];
+    for cy in c_lo..=c_hi {
+        for kz in kz0..=kz1 {
+            for kx in kx0..=kx1 {
+                let k = IVec3::new(kx, cy, kz);
+                let base = k * cs;
+                let lx0 = (x0 - base.x).max(0);
+                let lx1 = (x0 + ZONA - 1 - base.x).min(cs - 1);
+                let lz0 = (z0 - base.z).max(0);
+                let lz1 = (z0 + ZONA - 1 - base.z).min(cs - 1);
+                let Some(ch) = w.chunk(k) else {
+                    // Chunk vacío: lo de abajo queda en aire.
+                    for lz in lz0..=lz1 {
+                        for lx in lx0..=lx1 {
+                            let c = (base.x + lx - x0) + ZONA * (base.z + lz - z0);
+                            abajo[c as usize] = Material::Aire;
+                        }
+                    }
+                    continue;
+                };
+                for ly in 0..cs {
+                    let y = base.y + ly;
+                    let k_y = (y - base_y) as usize;
+                    for lz in lz0..=lz1 {
+                        for lx in lx0..=lx1 {
+                            let c = ((base.x + lx - x0) + ZONA * (base.z + lz - z0)) as usize;
+                            let m = ch.get(IVec3::new(lx, ly, lz));
+                            if m.is_solid() && !m.is_ground() {
+                                masa[k_y] += m.density() * vol;
+                                if abajo[c].is_solid() {
+                                    cap[k_y] += m.strength();
+                                }
+                                ymin = ymin.min(y);
+                                ymax = ymax.max(y);
+                            }
+                            abajo[c] = m;
+                        }
+                    }
+                }
+            }
         }
-        tops.push((lo, hi));
     }
     if ymin > ymax {
         return Medida::default();
     }
     let n = (ymax - ymin + 1) as usize;
+    let off = (ymin - base_y) as usize;
     let mut capas = vec![Capa::default(); n];
-    let mut masa = vec![0.0f32; n];
-    let vol = VOXEL_SIZE * VOXEL_SIZE * VOXEL_SIZE;
-    for (i, &(x, zz)) in columnas.iter().enumerate() {
-        let (lo, hi) = tops[i];
-        if lo > hi {
-            continue;
-        }
-        let mut abajo = w.get(IVec3::new(x, lo - 1, zz));
-        for y in lo..=hi {
-            let m = w.get(IVec3::new(x, y, zz));
-            if m.is_solid() && !m.is_ground() {
-                let k = (y - ymin) as usize;
-                masa[k] += m.density() * vol;
-                if abajo.is_solid() {
-                    capas[k].capacidad += m.strength();
-                }
-            }
-            abajo = m;
-        }
-    }
     let mut acumulada = 0.0;
     for k in (0..n).rev() {
-        acumulada += masa[k];
+        acumulada += masa[off + k];
+        capas[k].capacidad = cap[off + k];
         capas[k].carga = acumulada;
         capas[k].alto_encima_m = (n - 1 - k) as f32 * VOXEL_SIZE;
     }
     Medida { y0: ymin, capas }
-}
-
-/// Primer y último vóxel de construcción (no terreno) de una columna.
-fn rango_columna(w: &World, x: i32, z: i32, cys: &[i32]) -> (i32, i32) {
-    let cs = crate::CHUNK_SIZE;
-    let (mut lo, mut hi) = (i32::MAX, i32::MIN);
-    for &cy in cys {
-        for ly in 0..cs {
-            let y = cy * cs + ly;
-            let m = w.get(IVec3::new(x, y, z));
-            if m.is_solid() && !m.is_ground() {
-                lo = lo.min(y);
-                hi = hi.max(y);
-            }
-        }
-    }
-    (lo, hi)
 }
 
 /// Alturas (en chunks) que existen en una columna de chunks.
@@ -177,7 +186,7 @@ fn factor(alto_encima_m: f32) -> f32 {
 }
 
 /// Peor capa de la zona: (y, exigencia). Exigencia > 1 = colapsa;
-/// entre 1/1,4 y 1 = dañada.
+/// entre [`DANADA`] y 1 = dañada.
 fn peor_capa(actual: &Medida, refm: &Medida, mult: f32) -> Option<(i32, f32)> {
     let masa_min = 50.0 * VOXEL_SIZE.powi(3) * 2000.0;
     let mut peor: Option<(i32, f32)> = None;
@@ -241,6 +250,7 @@ impl Estructuras {
             ZonaEstado {
                 referencia,
                 multiplicador: 1.0,
+                aportes: FxHashMap::default(),
                 inactiva: 0.0,
             },
         );
@@ -293,7 +303,21 @@ impl Estructuras {
                 true
             }
         });
-        for ev in listos {
+        // Repartir el trabajo entre cuadros con un presupuesto: un colapso
+        // gasta todo el del cuadro; una grieta o una evaluación, una parte.
+        // Lo que no cabe espera al cuadro siguiente.
+        let mut presupuesto = 4;
+        for mut ev in listos {
+            let costo = match ev.tipo {
+                Tipo::Colapso(_) => 4,
+                Tipo::Dano { .. } | Tipo::Evaluar => 1,
+            };
+            if costo > presupuesto {
+                ev.espera = 0.0;
+                self.eventos.push(ev);
+                continue;
+            }
+            presupuesto -= costo;
             match ev.tipo {
                 Tipo::Evaluar => self.evaluar(w, ev.zona),
                 Tipo::Colapso(y) => self.colapsar(w, ev.zona, y, &mut out, &mut dirty),
@@ -310,7 +334,7 @@ impl Estructuras {
                             zona: ev.zona,
                             tipo: Tipo::Colapso(y2),
                         }),
-                        Some((_, e)) if e >= 1.0 / 1.4 && restante > 0.0 => {
+                        Some((_, e)) if e >= DANADA && restante > 0.0 => {
                             self.eventos.push(Evento {
                                 espera: 0.3,
                                 zona: ev.zona,
@@ -350,7 +374,7 @@ impl Estructuras {
                     zona: z,
                     tipo: Tipo::Colapso(y),
                 });
-            } else if e >= 1.0 / 1.4 {
+            } else if e >= DANADA {
                 self.eventos.push(Evento {
                     espera: 0.3,
                     zona: z,
@@ -393,6 +417,12 @@ impl Estructuras {
         dirty: &mut FxHashSet<IVec3>,
     ) {
         self.colapsos += 1;
+        if std::env::var("DBG").is_ok() {
+            eprintln!(
+                "COLAPSO {z} y={y} mult={:?}",
+                self.zonas.get(&z).map(|e| e.multiplicador)
+            );
+        }
         // Vecinas: guardar su referencia antes de tocar nada.
         let vecinas = [IVec2::X, IVec2::NEG_X, IVec2::Y, IVec2::NEG_Y].map(|d| z + d);
         for v in vecinas {
@@ -400,7 +430,8 @@ impl Estructuras {
         }
         let (x0, z0) = (z.x * ZONA, z.y * ZONA);
         // Región para revisar voladizos: la zona más el mayor vuelo posible.
-        let vuelo = (Material::Metal.span_m() / VOXEL_SIZE) as i32;
+        // Más allá de 4 m de la zona se da por apoyado (borde de la región).
+        let vuelo = (4.0 / VOXEL_SIZE) as i32;
         let top = self
             .zonas
             .get(&z)
@@ -408,7 +439,8 @@ impl Estructuras {
             .unwrap_or(y + FRANJA);
         let rmin = IVec3::new(x0 - vuelo, y, z0 - vuelo);
         let rmax = IVec3::new(x0 + ZONA + vuelo - 1, top + 1, z0 + ZONA + vuelo - 1);
-        let antes = apoyo(w, rmin, rmax);
+        let mut rejilla = Rejilla::new(w, rmin, rmax);
+        let antes = rejilla.propagar();
 
         // 1) La franja se desmorona.
         let franja = portantes_todos(w, z, y, y + FRANJA);
@@ -420,20 +452,22 @@ impl Estructuras {
             }
         }
         // 2) Lo que quedó más lejos de un apoyo de lo que aguanta, cae.
-        let despues = apoyo(w, rmin, rmax);
-        let mut cae: FxHashSet<IVec3> = FxHashSet::default();
-        for (i, s) in antes.valores.iter().enumerate() {
-            if *s > 0 && despues.valores[i] <= 0 {
-                let p = antes.pos(i);
-                if w.get(p).is_solid() {
-                    cae.insert(p);
-                }
+        rejilla.llenar(
+            w,
+            IVec3::new(x0, y, z0),
+            IVec3::new(x0 + ZONA - 1, y + FRANJA - 1, z0 + ZONA - 1),
+        );
+        let despues = rejilla.propagar();
+        let mut lista = Vec::new();
+        for (i, s) in antes.iter().enumerate() {
+            if *s > 0 && despues[i] <= 0 {
+                rejilla.voxeles(w, i, &mut lista);
             }
         }
+        let cae: FxHashSet<IVec3> = lista.iter().copied().collect();
         // Agrupar por piezas conectadas.
         let mut piezas = Vec::new();
         let mut vistos: FxHashSet<IVec3> = FxHashSet::default();
-        let mut lista: Vec<IVec3> = cae.iter().copied().collect();
         lista.sort_by_key(|q| (q.y, q.z, q.x));
         for p in lista {
             if !vistos.insert(p) {
@@ -481,11 +515,6 @@ impl Estructuras {
         let piezas = fragmentos;
         let mut semillas = Vec::new();
         for pieza in piezas {
-            for q in &pieza {
-                for n in NEIGHBORS {
-                    semillas.push(*q + n);
-                }
-            }
             out.debris.push(w.detach(pieza, dirty));
         }
         for p in &franja {
@@ -495,20 +524,32 @@ impl Estructuras {
         }
         semillas.sort_by_key(|q| (q.y, q.z, q.x));
         semillas.dedup();
-        semillas.retain(|q| w.get(*q).is_solid());
+        // Las que la rejilla ya da por apoyadas no hace falta buscarlas vóxel a
+        // vóxel (esa búsqueda recorre el edificio entero hasta el suelo).
+        semillas.retain(|q| {
+            w.get(*q).is_solid()
+                && rejilla
+                    .celda_de(*q)
+                    .is_none_or(|c| despues[rejilla.indice(c)] <= 0)
+        });
         out.debris.extend(w.release_unsupported(&semillas, dirty));
 
-        // 3) La carga pasa a las vecinas, que se vuelven a evaluar.
-        let carga = self
-            .zonas
-            .get(&z)
-            .and_then(|e| {
-                e.referencia
-                    .capas
-                    .get((y - e.referencia.y0).max(0) as usize)
-            })
+        // 3) Lo que quedó en pie es la nueva referencia de la zona: no se vuelve
+        // a juzgar contra el edificio que ya no está (ni contra sus escombros).
+        let nueva = medir(w, z);
+        // La carga que sigue encima de la franja caída (colgando de las
+        // vecinas) pasa a ellas; si lo de arriba se cayó, no pasa nada.
+        let colgando = nueva
+            .capas
+            .get((y + FRANJA - nueva.y0).max(0) as usize)
+            .filter(|_| y + FRANJA >= nueva.y0)
             .map(|c| c.carga)
             .unwrap_or(0.0);
+        if let Some(e) = self.zonas.get_mut(&z) {
+            e.referencia = nueva;
+            e.aportes.clear();
+            e.multiplicador = 1.0;
+        }
         for v in vecinas {
             if let Some(e) = self.zonas.get_mut(&v) {
                 let propia = e
@@ -518,21 +559,18 @@ impl Estructuras {
                     .map(|c| c.carga)
                     .unwrap_or(0.0);
                 if propia > 0.0 {
-                    e.multiplicador += 0.25 * carga / propia;
-                    self.eventos.push(Evento {
-                        espera: 0.4,
-                        zona: v,
-                        tipo: Tipo::Evaluar,
-                    });
+                    let aporte = 0.25 * colgando / propia;
+                    let antes = e.aportes.insert(z, aporte).unwrap_or(0.0);
+                    e.multiplicador = 1.0 + e.aportes.values().sum::<f32>();
+                    if aporte > antes + 0.01 {
+                        self.eventos.push(Evento {
+                            espera: 0.4,
+                            zona: v,
+                            tipo: Tipo::Evaluar,
+                        });
+                    }
                 }
             }
-        }
-        // Lo que quedó en pie es la nueva referencia de la zona: no se vuelve a
-        // juzgar contra el edificio que ya no está (ni contra sus escombros).
-        let nueva = medir(w, z);
-        if let Some(e) = self.zonas.get_mut(&z) {
-            e.referencia = nueva;
-            e.multiplicador = 1.0;
         }
     }
 }
@@ -577,131 +615,232 @@ fn portantes_todos(w: &World, z: IVec2, y0: i32, y1: i32) -> Vec<IVec3> {
 /// una cadena vertical) sobre el terreno o algo fuera de la región, y menos
 /// cuanto más lejos está en horizontal de un apoyo según el vuelo de su
 /// material. 0 = no se sostiene.
-struct Apoyo {
+/// Lado de las celdas del cálculo de apoyo, en vóxeles (≈25 cm). El apoyo se
+/// calcula por celdas y no por vóxel: a 6,25 cm son 64 veces menos casillas.
+const CELDA: i32 = {
+    let c = (0.25 / VOXEL_SIZE + 0.5) as i32;
+    if c < 1 { 1 } else { c }
+};
+
+/// Materiales del entorno de un colapso, por celdas de [`CELDA`] vóxeles.
+struct Rejilla {
+    /// Esquina (en vóxeles) de la celda 0.
     min: IVec3,
+    /// Tamaño en celdas.
     dim: IVec3,
-    valores: Vec<i32>,
+    mat: Vec<Material>,
+    /// Columnas (x, z) de la capa de abajo que se apoyan en algo de afuera.
+    apoyada_abajo: Vec<bool>,
 }
 
-impl Apoyo {
-    fn pos(&self, i: usize) -> IVec3 {
+impl Rejilla {
+    fn new(w: &World, min: IVec3, max: IVec3) -> Self {
+        let dim = (max - min + IVec3::splat(CELDA)) / CELDA;
+        let n = (dim.x * dim.y * dim.z) as usize;
+        let mut r = Rejilla {
+            min,
+            dim,
+            mat: vec![Material::Aire; n],
+            apoyada_abajo: vec![false; (dim.x * dim.z) as usize],
+        };
+        // Lo que hay justo debajo de la región.
+        let y = min.y - 1;
+        for z in 0..dim.z * CELDA {
+            for x in 0..dim.x * CELDA {
+                if w.get(IVec3::new(min.x + x, y, min.z + z)).is_solid() {
+                    r.apoyada_abajo[(x / CELDA + dim.x * (z / CELDA)) as usize] = true;
+                }
+            }
+        }
+        r.llenar(w, min, r.max_voxel());
+        r
+    }
+
+    fn max_voxel(&self) -> IVec3 {
+        self.min + self.dim * CELDA - IVec3::ONE
+    }
+
+    fn indice(&self, c: IVec3) -> usize {
+        (c.x + self.dim.x * (c.z + self.dim.z * c.y)) as usize
+    }
+
+    fn celda_de(&self, p: IVec3) -> Option<IVec3> {
+        let c = (p - self.min).div_euclid(IVec3::splat(CELDA));
+        (c.cmpge(IVec3::ZERO).all() && c.cmplt(self.dim).all()).then_some(c)
+    }
+
+    /// Vuelve a leer del mundo las celdas que tocan la caja `[lo, hi]` (vóxeles).
+    /// Lee chunk por chunk, sin buscar en el mapa de chunks por cada vóxel.
+    fn llenar(&mut self, w: &World, lo: IVec3, hi: IVec3) {
+        let (Some(c0), Some(c1)) = (
+            self.celda_de(lo.max(self.min)),
+            self.celda_de(hi.min(self.max_voxel())),
+        ) else {
+            return;
+        };
+        for cy in c0.y..=c1.y {
+            for cz in c0.z..=c1.z {
+                for cx in c0.x..=c1.x {
+                    let i = self.indice(IVec3::new(cx, cy, cz));
+                    self.mat[i] = Material::Aire;
+                }
+            }
+        }
+        let v0 = self.min + c0 * CELDA;
+        let v1 = self.min + c1 * CELDA + IVec3::splat(CELDA - 1);
+        let cs = crate::CHUNK_SIZE;
+        let k0 = v0.div_euclid(IVec3::splat(cs));
+        let k1 = v1.div_euclid(IVec3::splat(cs));
+        for ky in k0.y..=k1.y {
+            for kz in k0.z..=k1.z {
+                for kx in k0.x..=k1.x {
+                    let k = IVec3::new(kx, ky, kz);
+                    let Some(ch) = w.chunk(k) else { continue };
+                    let base = k * cs;
+                    let a = (v0 - base).max(IVec3::ZERO);
+                    let b = (v1 - base).min(IVec3::splat(cs - 1));
+                    for ly in a.y..=b.y {
+                        for lz in a.z..=b.z {
+                            for lx in a.x..=b.x {
+                                let l = IVec3::new(lx, ly, lz);
+                                let m = ch.get(l);
+                                if !m.is_solid() {
+                                    continue;
+                                }
+                                let c = (base + l - self.min) / CELDA;
+                                let i = self.indice(c);
+                                let actual = self.mat[i];
+                                if m.is_ground() || !actual.is_solid() {
+                                    self.mat[i] = m;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Propaga el apoyo desde el terreno y los bordes de la región. Cada celda
+    /// recibe un valor: > 0 se sostiene, <= 0 cae.
+    fn propagar(&self) -> Vec<i32> {
+        let dim = self.dim;
+        let n = self.mat.len();
+        let mat = &self.mat;
+        let paso_m = CELDA as f32 * VOXEL_SIZE;
+        // Construcción que hay encima de cada celda en su columna: un voladizo
+        // con pisos encima vuela mucho menos que una losa de techo.
+        let mut encima = vec![0u16; n];
+        for z in 0..dim.z {
+            for x in 0..dim.x {
+                let mut c = 0u16;
+                for y in (0..dim.y).rev() {
+                    let i = (x + dim.x * (z + dim.z * y)) as usize;
+                    encima[i] = c;
+                    let m = mat[i];
+                    if m.is_solid() && !m.is_ground() {
+                        c = c.saturating_add(1);
+                    }
+                }
+            }
+        }
+        let costo = |m: Material, j: usize| -> i32 {
+            let carga = 1.0 + encima[j] as f32 * paso_m / METROS_POR_VUELO;
+            ((APOYO as f32 * paso_m * carga / m.span_m().max(0.1)).ceil() as i32).max(1)
+        };
+        let mut val = vec![0i32; n];
+        let mut cubetas: Vec<Vec<u32>> = vec![Vec::new(); (APOYO + 1) as usize];
+        for y in 0..dim.y {
+            for z in 0..dim.z {
+                for x in 0..dim.x {
+                    let i = (x + dim.x * (z + dim.z * y)) as usize;
+                    let m = mat[i];
+                    if !m.is_solid() {
+                        continue;
+                    }
+                    let borde = x == 0 || z == 0 || x == dim.x - 1 || z == dim.z - 1;
+                    let fuera_abajo = y == 0 && self.apoyada_abajo[(x + dim.x * z) as usize];
+                    if m.is_ground() || borde || fuera_abajo {
+                        val[i] = APOYO;
+                        cubetas[APOYO as usize].push(i as u32);
+                    }
+                }
+            }
+        }
+        let (sx, sz) = (1i32, dim.x);
+        let sy = dim.x * dim.z;
+        for v in (1..=APOYO).rev() {
+            while let Some(i) = cubetas[v as usize].pop() {
+                let i = i as i32;
+                if val[i as usize] != v {
+                    continue;
+                }
+                let (x, z, y) = (i % dim.x, (i / dim.x) % dim.z, i / sy);
+                let vecinos = [
+                    (x + 1 < dim.x, sx, 0),
+                    (x > 0, -sx, 0),
+                    (z + 1 < dim.z, sz, 0),
+                    (z > 0, -sz, 0),
+                    (y + 1 < dim.y, sy, 1),
+                    (y > 0, -sy, -1),
+                ];
+                for (dentro, d, vertical) in vecinos {
+                    if !dentro {
+                        continue;
+                    }
+                    let j = (i + d) as usize;
+                    let m = mat[j];
+                    if !m.is_solid() || m.is_ground() {
+                        continue;
+                    }
+                    // Hacia arriba sin pérdida (apoyado); de lado según el vuelo;
+                    // colgando hacia abajo cuesta el triple.
+                    let nv = match vertical {
+                        1 => v,
+                        -1 => v - 3 * costo(m, j),
+                        _ => v - costo(m, j),
+                    };
+                    if nv > val[j] {
+                        val[j] = nv;
+                        cubetas[nv.max(0) as usize].push(j as u32);
+                    }
+                }
+            }
+        }
+        for (i, m) in mat.iter().enumerate() {
+            if !m.is_solid() || m.is_ground() {
+                val[i] = 0;
+            }
+        }
+        val
+    }
+
+    /// Valor de apoyo del vóxel `p`.
+    #[cfg(test)]
+    fn valor(&self, vals: &[i32], p: IVec3) -> i32 {
+        self.celda_de(p).map(|c| vals[self.indice(c)]).unwrap_or(0)
+    }
+
+    /// Vóxeles de construcción de la celda `i`.
+    fn voxeles(&self, w: &World, i: usize, out: &mut Vec<IVec3>) {
         let i = i as i32;
-        let x = i % self.dim.x;
-        let z = (i / self.dim.x) % self.dim.z;
-        let y = i / (self.dim.x * self.dim.z);
-        self.min + IVec3::new(x, y, z)
-    }
-}
-
-fn apoyo(w: &World, min: IVec3, max: IVec3) -> Apoyo {
-    let dim = max - min + IVec3::ONE;
-    let n = (dim.x * dim.y * dim.z) as usize;
-    let idx = |p: IVec3| -> Option<usize> {
-        let l = p - min;
-        if l.cmplt(IVec3::ZERO).any() || l.cmpge(dim).any() {
-            None
-        } else {
-            Some((l.x + dim.x * (l.z + dim.z * l.y)) as usize)
-        }
-    };
-    let mut mat = vec![Material::Aire; n];
-    for y in 0..dim.y {
-        for z in 0..dim.z {
-            for x in 0..dim.x {
-                let p = min + IVec3::new(x, y, z);
-                mat[(x + dim.x * (z + dim.z * y)) as usize] = w.get(p);
-            }
-        }
-    }
-    let mut val = vec![0i32; n];
-    // Cola por cubetas (valores de APOYO hacia abajo).
-    let mut cubetas: Vec<Vec<u32>> = vec![Vec::new(); (APOYO + 1) as usize];
-    for y in 0..dim.y {
-        for z in 0..dim.z {
-            for x in 0..dim.x {
-                let i = (x + dim.x * (z + dim.z * y)) as usize;
-                let m = mat[i];
-                if !m.is_solid() {
-                    continue;
-                }
-                if m.is_ground() {
-                    val[i] = APOYO;
-                    cubetas[APOYO as usize].push(i as u32);
-                    continue;
-                }
-                let borde = x == 0 || z == 0 || x == dim.x - 1 || z == dim.z - 1;
-                let abajo = min + IVec3::new(x, y - 1, z);
-                let fuera_abajo = y == 0 && w.get(abajo).is_solid();
-                if borde || fuera_abajo {
-                    val[i] = APOYO;
-                    cubetas[APOYO as usize].push(i as u32);
+        let c = IVec3::new(
+            i % self.dim.x,
+            i / (self.dim.x * self.dim.z),
+            (i / self.dim.x) % self.dim.z,
+        );
+        let base = self.min + c * CELDA;
+        for y in 0..CELDA {
+            for z in 0..CELDA {
+                for x in 0..CELDA {
+                    let p = base + IVec3::new(x, y, z);
+                    let m = w.get(p);
+                    if m.is_solid() && !m.is_ground() {
+                        out.push(p);
+                    }
                 }
             }
         }
-    }
-    // Construcción que hay encima de cada vóxel en su columna: un voladizo con
-    // pisos encima vuela mucho menos que una losa de techo.
-    let mut encima = vec![0u16; n];
-    for z in 0..dim.z {
-        for x in 0..dim.x {
-            let mut c = 0u16;
-            for y in (0..dim.y).rev() {
-                let i = (x + dim.x * (z + dim.z * y)) as usize;
-                encima[i] = c;
-                let m = mat[i];
-                if m.is_solid() && !m.is_ground() {
-                    c = c.saturating_add(1);
-                }
-            }
-        }
-    }
-    let costo = |m: Material, j: usize| -> i32 {
-        let carga = 1.0 + encima[j] as f32 * VOXEL_SIZE / METROS_POR_VUELO;
-        ((APOYO as f32 * VOXEL_SIZE * carga / m.span_m().max(0.1)).ceil() as i32).max(1)
-    };
-    for v in (1..=APOYO).rev() {
-        while let Some(i) = cubetas[v as usize].pop() {
-            let i = i as usize;
-            if val[i] != v {
-                continue;
-            }
-            let p = {
-                let ii = i as i32;
-                min + IVec3::new(ii % dim.x, ii / (dim.x * dim.z), (ii / dim.x) % dim.z)
-            };
-            for d in NEIGHBORS {
-                let q = p + d;
-                let Some(j) = idx(q) else { continue };
-                let m = mat[j];
-                if !m.is_solid() || m.is_ground() {
-                    continue;
-                }
-                // Hacia arriba sin pérdida (apoyado); de lado según el vuelo;
-                // colgando hacia abajo cuesta el triple.
-                let nv = if d == IVec3::Y {
-                    v
-                } else if d == IVec3::NEG_Y {
-                    v - 3 * costo(m, j)
-                } else {
-                    v - costo(m, j)
-                };
-                if nv > val[j] {
-                    val[j] = nv;
-                    cubetas[nv.max(0) as usize].push(j as u32);
-                }
-            }
-        }
-    }
-    // Lo que no es construcción no cuenta.
-    for (i, m) in mat.iter().enumerate() {
-        if !m.is_solid() || m.is_ground() {
-            val[i] = 0;
-        }
-    }
-    Apoyo {
-        min,
-        dim,
-        valores: val,
     }
 }
 
@@ -864,20 +1003,18 @@ mod tests {
             IVec3::new(v(8.0) - 1, alto + g, v(2.0)),
             Material::Ladrillo,
         );
-        let s = apoyo(
+        let rej = Rejilla::new(
             &w,
             IVec3::new(-v(4.0), 1, -v(4.0)),
             IVec3::new(v(14.0), alto + g + 1, v(6.0)),
         );
+        let vals = rej.propagar();
         let medio = IVec3::new(v(4.0), alto + 1, v(1.0));
-        let i = medio - s.min;
-        let i = (i.x + s.dim.x * (i.z + s.dim.z * i.y)) as usize;
         assert!(
-            s.valores[i] <= 0,
+            rej.valor(&vals, medio) <= 0,
             "el centro de una losa de ladrillo de 8 m no se sostiene solo por vuelo"
         );
-        let cerca = IVec3::new(v(0.5), alto + 1, v(1.0)) - s.min;
-        let j = (cerca.x + s.dim.x * (cerca.z + s.dim.z * cerca.y)) as usize;
-        assert!(s.valores[j] > 0, "junto al muro sí");
+        let cerca = IVec3::new(v(0.5), alto + 1, v(1.0));
+        assert!(rej.valor(&vals, cerca) > 0, "junto al muro sí");
     }
 }

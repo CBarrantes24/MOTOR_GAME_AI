@@ -43,6 +43,7 @@ fn main() -> ExitCode {
         }
         Some("captura") => captura(&args),
         Some("rendimiento") => rendimiento(&args),
+        Some("derrumbe") => perfil_derrumbe(&args),
         Some("mapa") if args.get(1).map(String::as_str) == Some("descargar") => {
             mapa_descargar(&args[1..])
         }
@@ -57,7 +58,7 @@ fn main() -> ExitCode {
     }
 }
 
-const AYUDA: &str = "uso: motor <esquema | ejemplo [ciudad] | validar <escena.json> | simular <escena.json> [--sin-malla] | captura <escena.json> <salida.png> [--camara x,y,z,yaw,pitch] [--ancho N] [--alto N] [--con-acciones] [--niebla M] | rendimiento <escena.json> [--cuadros N] [--lod metros|no] [--ancho N] [--alto N] | mapa descargar <carpeta> [--zona sur,oeste,norte,este] [--nombre N] [--sin-osm | --osm archivo.osm]>";
+const AYUDA: &str = "uso: motor <esquema | ejemplo [ciudad] | validar <escena.json> | simular <escena.json> [--sin-malla] | captura <escena.json> <salida.png> [--camara x,y,z,yaw,pitch] [--ancho N] [--alto N] [--con-acciones] [--niebla M] | derrumbe <escena.json> [--segundos S] | rendimiento <escena.json> [--cuadros N] [--lod metros|no] [--ancho N] [--alto N] | mapa descargar <carpeta> [--zona sur,oeste,norte,este] [--nombre N] [--sin-osm | --osm archivo.osm]>";
 
 /// Mide cuánto tarda en dibujarse la escena desde el punto de inicio,
 /// mirando a los cuatro puntos cardinales.
@@ -501,4 +502,146 @@ fn simular(e: &Escena, con_malla: bool) -> Informe {
             mallado,
         },
     }
+}
+
+/// Mide, sin ventana, lo que cuesta en CPU cada cuadro de un derrumbe en el
+/// visor: modelo estructural, remallado, colisionadores y escombros con Rapier.
+fn perfil_derrumbe(args: &[String]) -> Result<(), String> {
+    use motor_fisica::{Escombros, Evento};
+    let escena = leer(args.get(1))?;
+    let segundos: f32 = opcion(args, "--segundos")
+        .map(|s| s.parse().unwrap_or(10.0))
+        .unwrap_or(10.0);
+    let mut mundo = escena.construir();
+    let (_a, device, queue) = motor_render::headless_device()?;
+    let mut renderer = motor_render::Renderer::new(device, queue, wgpu_formato());
+    renderer.sync_all(&mundo);
+    let camara = camara_por_defecto(&escena);
+    renderer.stream_with_budget(&mundo, &camara, usize::MAX);
+    let mut est = Estructuras::new();
+    let mut esc = Escombros::new();
+    let mut mallas = std::collections::HashMap::new();
+
+    #[derive(Default, Serialize)]
+    struct Parte {
+        total_ms: f64,
+        max_ms: f64,
+    }
+    impl Parte {
+        fn sumar(&mut self, t: Instant) {
+            let v = t.elapsed().as_secs_f64() * 1000.0;
+            self.total_ms += v;
+            self.max_ms = self.max_ms.max(v);
+        }
+    }
+    #[derive(Default, Serialize)]
+    struct Perfil {
+        cuadros: u32,
+        cuadros_lentos_mas_de_16ms: u32,
+        peor_cuadro_ms: f64,
+        explosion: Parte,
+        estructura: Parte,
+        remallado: Parte,
+        colisionadores: Parte,
+        escombros_nuevos: Parte,
+        fisica_escombros: Parte,
+        asentar: Parte,
+        escombros_vivos_max: usize,
+    }
+    let mut p = Perfil::default();
+
+    let mut aplicar = |r: motor_voxel::ExplosionResult,
+                       centro: Option<glam::Vec3>,
+                       mundo: &mut World,
+                       renderer: &mut motor_render::Renderer,
+                       esc: &mut Escombros,
+                       p: &mut Perfil| {
+        let t = Instant::now();
+        renderer.sync_chunks(mundo, &r.dirty_chunks);
+        p.remallado.sumar(t);
+        let t = Instant::now();
+        esc.mundo_cambio(mundo, &r.dirty_chunks);
+        p.colisionadores.sumar(t);
+        let t = Instant::now();
+        for d in r.debris {
+            let malla = mesh::mesh_voxels(&d.voxels, d.min);
+            let min = d.min;
+            let id = esc.agregar(mundo, d, centro);
+            let m = glam::Mat4::from_translation(min.as_vec3() * motor_voxel::VOXEL_SIZE);
+            if let Some(g) = renderer.create_mesh(&malla, m) {
+                mallas.insert(id, g);
+            }
+        }
+        p.escombros_nuevos.sumar(t);
+    };
+
+    let dt = 1.0 / 60.0;
+    let n = (segundos / dt) as u32;
+    for i in 0..n {
+        let cuadro = Instant::now();
+        if i == 0 {
+            for a in &escena.acciones {
+                let e = a.to_explosion();
+                let c = e.center;
+                let t = Instant::now();
+                let r = est.explotar(&mut mundo, e);
+                p.explosion.sumar(t);
+                aplicar(r, Some(c), &mut mundo, &mut renderer, &mut esc, &mut p);
+            }
+        }
+        if est.activo() {
+            let t = Instant::now();
+            let r = est.paso(&mut mundo, dt);
+            p.estructura.sumar(t);
+            aplicar(r, None, &mut mundo, &mut renderer, &mut esc, &mut p);
+        }
+        let t = Instant::now();
+        let eventos = esc.paso(&mut mundo, dt);
+        p.fisica_escombros.sumar(t);
+        let t = Instant::now();
+        let mut asentados: Vec<glam::IVec3> = Vec::new();
+        for ev in eventos {
+            if let Evento::Asentado { chunks, .. } = ev {
+                asentados.extend(chunks);
+            }
+        }
+        asentados.sort_by_key(|k| (k.y, k.z, k.x));
+        asentados.dedup();
+        if !asentados.is_empty() {
+            renderer.sync_chunks(&mundo, &asentados);
+        }
+        p.asentar.sumar(t);
+        p.escombros_vivos_max = p.escombros_vivos_max.max(esc.cantidad());
+        let ms = cuadro.elapsed().as_secs_f64() * 1000.0;
+        p.cuadros += 1;
+        p.peor_cuadro_ms = p.peor_cuadro_ms.max(ms);
+        if ms > 16.7 {
+            p.cuadros_lentos_mas_de_16ms += 1;
+        }
+    }
+    let r = |v: &mut Parte| {
+        v.total_ms = (v.total_ms * 10.0).round() / 10.0;
+        v.max_ms = (v.max_ms * 10.0).round() / 10.0;
+    };
+    for v in [
+        &mut p.explosion,
+        &mut p.estructura,
+        &mut p.remallado,
+        &mut p.colisionadores,
+        &mut p.escombros_nuevos,
+        &mut p.fisica_escombros,
+        &mut p.asentar,
+    ] {
+        r(v);
+    }
+    p.peor_cuadro_ms = (p.peor_cuadro_ms * 10.0).round() / 10.0;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&p).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+fn wgpu_formato() -> wgpu::TextureFormat {
+    wgpu::TextureFormat::Rgba8UnormSrgb
 }

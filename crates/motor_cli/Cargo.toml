@@ -18,3 +18,5 @@ schemars.workspace = true
 motor_render.workspace = true
 glam.workspace = true
 motor_mapa.workspace = true
+motor_fisica.workspace = true
+wgpu.workspace = true

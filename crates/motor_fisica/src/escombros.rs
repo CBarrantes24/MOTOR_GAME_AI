@@ -131,6 +131,11 @@ impl Escombros {
 
     /// Avisa que estos chunks del mundo cambiaron (explosión, escombro
     /// asentado): se rehacen sus colisionadores si existían.
+    /// Escombros en movimiento.
+    pub fn cantidad(&self) -> usize {
+        self.cuerpos.len()
+    }
+
     pub fn mundo_cambio(&mut self, world: &World, chunks: &[IVec3]) {
         for k in chunks {
             if self.estaticos.contains_key(k) {
@@ -175,8 +180,18 @@ impl Escombros {
             .build();
         let f = &mut self.fisica;
         let handle = f.bodies.insert(cuerpo);
-        let col = ColliderBuilder::voxels(Vector::ONE, &celdas)
-            .density(densidad.max(0.1))
+        // Colisionador en caja (la del contorno del escombro): mucho más barato
+        // que uno de vóxeles cuando caen decenas de pedazos a la vez. La
+        // densidad se ajusta para que la masa sea la real.
+        let mut hi = IVec3::ZERO;
+        for c in &celdas {
+            hi = hi.max(*c);
+        }
+        let lado = (hi + IVec3::ONE).as_vec3();
+        let caja = lado.x * lado.y * lado.z;
+        let col = ColliderBuilder::cuboid(lado.x * 0.5, lado.y * 0.5, lado.z * 0.5)
+            .translation(lado * 0.5)
+            .density((densidad * volumen / caja).max(0.05))
             .friction(0.8)
             .restitution(0.05)
             .build();
@@ -213,7 +228,9 @@ impl Escombros {
             self.acumulado = 0.0;
             return eventos;
         }
-        self.acumulado = (self.acumulado + dt).min(DT * 4.0);
+        // Como mucho dos pasos por cuadro: si el cuadro fue lento, la física
+        // va un poco más despacio en vez de hundir aún más los FPS.
+        self.acumulado = (self.acumulado + dt).min(DT * 2.0);
         while self.acumulado >= DT {
             self.fisica.step();
             self.acumulado -= DT;
@@ -226,6 +243,7 @@ impl Escombros {
             }
         }
 
+        let mut cambiados: rustc_hash::FxHashSet<IVec3> = Default::default();
         let mut i = 0;
         while i < self.cuerpos.len() {
             let c = &self.cuerpos[i];
@@ -264,13 +282,20 @@ impl Escombros {
                 if !world.get(celda).is_solid() {
                     world.set(celda, *m);
                     puestos += 1;
+                    // Su chunk, y el vecino solo si el vóxel toca el borde.
                     let k = celda.div_euclid(IVec3::splat(CHUNK_SIZE));
-                    for dz in -1..=1 {
-                        for dy in -1..=1 {
-                            for dx in -1..=1 {
-                                sucios.insert((k + IVec3::new(dx, dy, dz)).to_array());
-                            }
+                    let l = celda - k * CHUNK_SIZE;
+                    sucios.insert(k.to_array());
+                    for eje in 0..3 {
+                        let mut d = IVec3::ZERO;
+                        if l[eje] == 0 {
+                            d[eje] = -1;
+                        } else if l[eje] == CHUNK_SIZE - 1 {
+                            d[eje] = 1;
+                        } else {
+                            continue;
                         }
+                        sucios.insert((k + d).to_array());
                     }
                 }
             }
@@ -279,13 +304,18 @@ impl Escombros {
                 .map(IVec3::from_array)
                 .filter(|k| world.chunk(*k).is_some())
                 .collect();
-            self.mundo_cambio(world, &chunks);
+            cambiados.extend(chunks.iter().copied());
             eventos.push(Evento::Asentado {
                 id: c.id,
                 chunks,
                 voxeles: puestos,
             });
         }
+        // Colisionadores del mundo: una sola vez por chunk aunque se hayan
+        // asentado varios escombros en él.
+        let mut cambiados: Vec<IVec3> = cambiados.into_iter().collect();
+        cambiados.sort_by_key(|k| (k.y, k.z, k.x));
+        self.mundo_cambio(world, &cambiados);
         eventos
     }
 }
