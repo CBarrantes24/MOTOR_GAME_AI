@@ -1,0 +1,14 @@
+[package]
+name = "motor_actores"
+description = "Personajes con IA: facciones, percepción, combate y zombies."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+motor_voxel.workspace = true
+motor_escena.workspace = true
+motor_fisica.workspace = true
+glam.workspace = true
+serde.workspace = true
+rustc-hash.workspace = true

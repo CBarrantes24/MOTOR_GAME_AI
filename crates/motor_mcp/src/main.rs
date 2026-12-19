@@ -154,9 +154,9 @@ fn herramientas() -> Value {
         },
         {
             "name": "ejemplo_escena",
-            "description": "Un ejemplo listo para copiar. 'torre' trae escena + guion TypeScript; 'demolicion' y 'ciudad' son solo escena.",
+            "description": "Un ejemplo listo para copiar. 'torre' y 'guerra' (pandillas, civiles, policía y una horda de zombies) traen escena + guion TypeScript; 'demolicion' y 'ciudad' son solo escena.",
             "inputSchema": { "type": "object", "properties": {
-                "tipo": { "type": "string", "enum": ["torre", "demolicion", "ciudad"] }
+                "tipo": { "type": "string", "enum": ["torre", "guerra", "demolicion", "ciudad"] }
             }, "required": ["tipo"] }
         },
         {
@@ -329,9 +329,7 @@ fn partida(p: &Path, e: &Escena, segundos: f32) -> Result<motor_juego::Partida, 
     let mut partida = motor_juego::Partida::nueva(e.clone(), &motor_juego::base_de(p))?;
     if segundos > 0.0 {
         for a in &e.acciones {
-            let r = partida
-                .estructuras
-                .explotar(&mut partida.mundo, a.to_explosion());
+            let r = partida.explotar(a.to_explosion());
             for d in &r.debris {
                 partida.mundo.settle_debris(d);
             }
@@ -354,10 +352,16 @@ fn llamar(nombre: &str, a: &Value) -> Result<Vec<Value>, String> {
                 texto("Guion (guárdalo como torre.ts):"),
                 texto(include_str!("../../../ejemplos/torre.ts")),
             ]),
+            "guerra" => Ok(vec![
+                texto("Escena (guárdala como guerra.json):"),
+                texto(include_str!("../../../ejemplos/guerra.json")),
+                texto("Guion (guárdalo como guerra.ts):"),
+                texto(include_str!("../../../ejemplos/guerra.ts")),
+            ]),
             "demolicion" => Ok(vec![json_texto(&motor_escena::ejemplo())]),
             "ciudad" => Ok(vec![json_texto(&motor_escena::ejemplo_ciudad())]),
             t => Err(format!(
-                "ejemplo desconocido \"{t}\" (torre, demolicion o ciudad)"
+                "ejemplo desconocido \"{t}\" (torre, guerra, demolicion o ciudad)"
             )),
         },
         "listar_archivos" => {
@@ -446,8 +450,14 @@ fn llamar(nombre: &str, a: &Value) -> Result<Vec<Value>, String> {
                 .clamp(64, 1080) as u32;
             let cam = camara(a, &e)?;
             let partida = partida(&p, &e, segundos)?;
-            let cap =
-                motor_render::capture_with(&partida.mundo, &cam, ancho, alto, Default::default())?;
+            let cap = motor_render::capture_extra(
+                &partida.mundo,
+                &cam,
+                ancho,
+                alto,
+                Default::default(),
+                &partida.mallas_actores(),
+            )?;
             let png = cap.png_bytes()?;
             let mut nota = format!(
                 "{} a los {segundos} s; cámara en {:?}. {} triángulos.",

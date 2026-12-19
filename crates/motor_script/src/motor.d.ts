@@ -42,6 +42,37 @@ type Material =
   | "vegetacion"
   | "roca_base"; // indestructible: el ancla de todo
 
+/** Clases de personaje. */
+type TipoActor =
+  | "zombie" // 80 de salud, muerde (14), deambula a 1,1 m/s y persigue a 3,6 m/s; ve a 22 m y huele a 3 m
+  | "pandillero" // 100 de salud, pistola (24 de daño, 30 m), ve a 45 m; huye si queda con menos de 30 %
+  | "civil" // 60 de salud, desarmado; huye de zombies, disparos y explosiones
+  | "policia"; // 130 de salud, fusil (30 de daño, 60 m), ve a 60 m
+
+/** Quién: el id de un actor o "jugador". */
+type Blanco = number | "jugador";
+
+type EstadoActor = "quieto" | "deambula" | "patrulla" | "va" | "investiga" | "persigue" | "ataca" | "huye" | "muerto";
+
+interface Actor {
+  id: number;
+  tipo: TipoActor;
+  faccion: string;
+  posicion: { x: number; y: number; z: number }; // pies, en metros
+  salud: number;
+  estado: EstadoActor;
+  objetivo: Blanco | null; // a quién ataca
+  arma: "mordida" | "punos" | "pistola" | "fusil";
+}
+
+/** Lo que pasó con los personajes desde el cuadro anterior (`motor.eventos()`). */
+type Evento =
+  | { tipo: "muerte"; id: number; clase: TipoActor; faccion: string; por: Blanco | null; posicion: [number, number, number] }
+  | { tipo: "infeccion"; id: number; posicion: [number, number, number] } // un mordido se levantó como zombie
+  | { tipo: "jugador_herido"; cantidad: number; salud: number; por: Blanco | null }
+  | { tipo: "jugador_muerto"; por: Blanco | null }
+  | { tipo: "disparo"; id: number; desde: [number, number, number]; hasta: [number, number, number]; acerto: Blanco | null };
+
 declare const motor: {
   /**
    * Explosión esférica. Pulveriza lo que su potencia puede romper (6 rompe
@@ -71,4 +102,53 @@ declare const motor: {
 
   /** Escribe en el registro (lo ves en la consola del visor y en `simular`). */
   log(...valores: unknown[]): void;
+
+  // ---------------------------------------------------------------- personajes
+  //
+  // Facciones que ya existen: "jugador", "zombies" (hostiles con todos),
+  // "civiles", "policia" y "pandilla" (la de los pandilleros sin facción).
+  // Cualquier otro nombre crea una facción nueva (neutral con todos hasta que
+  // fijes su relación). Si el jugador hiere a alguien de una facción neutral,
+  // esa facción se vuelve hostil con él. Las balas que fallan rompen el mundo.
+  // Quien muere mordido por un zombie se levanta como zombie a los 6 s.
+
+  /**
+   * Crea un personaje y devuelve su id. `p` es [x, z] (aparece en lo más alto
+   * de esa columna, por ejemplo un techo) o [x, y, z] (busca piso bajando desde y).
+   */
+  aparecer(tipo: TipoActor, p: [number, number] | Punto, opciones?: { faccion?: string; salud?: number }): number;
+
+  /** Personajes (vivos, salvo `vivos: false`), con filtros opcionales. `radio` va con `cerca` (20 m por defecto). */
+  actores(filtro?: { tipo?: TipoActor; faccion?: string; vivos?: boolean; cerca?: Punto; radio?: number }): Actor[];
+
+  /** Un personaje por id (también muerto, mientras su cuerpo siga), o null. */
+  actor(id: number): Actor | null;
+
+  /** Órdenes para cuando no hay enemigos a la vista (si ve uno, pelea o huye). */
+  mover(id: number, destino: Punto): boolean; // ir y quedarse ahí
+  patrullar(id: number, puntos: Punto[]): boolean; // recorrer en bucle
+  quieto(id: number): boolean; // no moverse
+  libre(id: number): boolean; // deambular (lo normal)
+
+  /** Que ataque a alguien aunque no sea su enemigo (lo busca). */
+  atacar(id: number, objetivo: Blanco): boolean;
+
+  /** Daño directo (o `curar`). El jugador tiene 100 de salud. */
+  danar(objetivo: Blanco, cantidad: number): void;
+  curar(objetivo: Blanco, cantidad: number): void;
+
+  /** Quita a un personaje del mundo sin matarlo. */
+  eliminar(id: number): boolean;
+
+  /** Lee o fija la relación entre dos facciones (en los dos sentidos). */
+  relacion(a: string, b: string, nueva?: "aliado" | "neutral" | "hostil"): "aliado" | "neutral" | "hostil";
+
+  /** Un ruido que atrae a zombies y curiosos y espanta a civiles (radio en m, 40 por defecto). */
+  ruido(p: Punto, radio?: number): void;
+
+  /** Eventos desde el cuadro anterior (muertes, infecciones, disparos, daño al jugador). */
+  eventos(): Evento[];
+
+  /** Salud del jugador (0 a 100), o null si no hay jugador en juego (en `simular` no hay). */
+  saludJugador(): number | null;
 };

@@ -1946,10 +1946,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "motor_actores"
+version = "0.1.0"
+dependencies = [
+ "glam 0.33.12",
+ "motor_escena",
+ "motor_fisica",
+ "motor_voxel",
+ "rustc-hash 2.1.5",
+ "serde",
+]
+
+[[package]]
 name = "motor_cli"
 version = "0.1.0"
 dependencies = [
  "glam 0.33.12",
+ "motor_actores",
  "motor_escena",
  "motor_fisica",
  "motor_juego",
@@ -1990,6 +2003,7 @@ name = "motor_juego"
 version = "0.1.0"
 dependencies = [
  "glam 0.33.12",
+ "motor_actores",
  "motor_escena",
  "motor_render",
  "motor_script",
@@ -2018,6 +2032,7 @@ name = "motor_mcp"
 version = "0.1.0"
 dependencies = [
  "glam 0.33.12",
+ "motor_actores",
  "motor_escena",
  "motor_juego",
  "motor_render",
@@ -2050,6 +2065,8 @@ dependencies = [
  "deno_core",
  "deno_error",
  "glam 0.33.12",
+ "motor_actores",
+ "motor_escena",
  "motor_voxel",
  "serde",
  "serde_json",
@@ -2061,6 +2078,7 @@ name = "motor_visor"
 version = "0.1.0"
 dependencies = [
  "glam 0.33.12",
+ "motor_actores",
  "motor_escena",
  "motor_fisica",
  "motor_juego",

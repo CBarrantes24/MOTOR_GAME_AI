@@ -1,0 +1,23 @@
+{
+  "nombre": "Guerra de combos en el barrio, y llegan los zombies",
+  "suelo": { "ancho": 90, "fondo": 90 },
+  "elementos": [
+    { "tipo": "edificio", "origen": [20, 0.75, 20], "ancho": 10, "fondo": 8, "pisos": 3, "material_muros": "ladrillo" },
+    { "tipo": "edificio", "origen": [58, 0.75, 22], "ancho": 9, "fondo": 9, "pisos": 4, "material_muros": "ladrillo" },
+    { "tipo": "edificio", "origen": [22, 0.75, 58], "ancho": 8, "fondo": 10, "pisos": 2, "material_muros": "ladrillo" },
+    { "tipo": "edificio", "origen": [57, 0.75, 60], "ancho": 12, "fondo": 8, "pisos": 3, "material_muros": "concreto" },
+    { "tipo": "caja", "min": [40, 0.75, 30], "max": [42, 2.0, 50], "material": "ladrillo" }
+  ],
+  "facciones": [
+    { "nombre": "los_del_cerro", "hostiles": ["la_oficina"], "color": [0.85, 0.2, 0.15] },
+    { "nombre": "la_oficina", "color": [0.15, 0.35, 0.85] }
+  ],
+  "actores": [
+    { "tipo": "pandillero", "faccion": "los_del_cerro", "en": [24, 42], "cantidad": 6, "radio": 4,
+      "patrulla": [[30, 36], [30, 48]] },
+    { "tipo": "pandillero", "faccion": "la_oficina", "en": [72, 42], "cantidad": 6, "radio": 4 },
+    { "tipo": "civil", "en": [45, 20], "cantidad": 8, "radio": 8 },
+    { "tipo": "policia", "en": [45, 80], "cantidad": 2, "radio": 2 }
+  ],
+  "script": "guerra.ts"
+}

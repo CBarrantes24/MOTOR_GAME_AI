@@ -77,6 +77,42 @@ impl World {
         self.chunks.get(&c).map_or(Material::Aire, |ch| ch.get(l))
     }
 
+    /// ¿Hay algún vóxel sólido en la caja [min, max] (inclusive)? Recorre chunk
+    /// a chunk y salta los vacíos: es lo que más usa la física de personajes.
+    pub fn any_solid(&self, min: IVec3, max: IVec3) -> bool {
+        let (c0, _) = split(min);
+        let (c1, _) = split(max);
+        for cy in c0.y..=c1.y {
+            for cz in c0.z..=c1.z {
+                for cx in c0.x..=c1.x {
+                    let c = IVec3::new(cx, cy, cz);
+                    let Some(ch) = self.chunks.get(&c) else {
+                        continue;
+                    };
+                    if ch.is_empty() {
+                        continue;
+                    }
+                    let base = c * CHUNK_SIZE;
+                    let lo = (min - base).max(IVec3::ZERO);
+                    let hi = (max - base).min(IVec3::splat(CHUNK_SIZE - 1));
+                    if ch.solid_count() as usize == crate::chunk::CHUNK_VOLUME {
+                        return true;
+                    }
+                    for y in lo.y..=hi.y {
+                        for z in lo.z..=hi.z {
+                            for x in lo.x..=hi.x {
+                                if ch.get(IVec3::new(x, y, z)).is_solid() {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// Escribe un vóxel y devuelve el material anterior.
     pub fn set(&mut self, p: IVec3, m: Material) -> Material {
         let (c, l) = split(p);
@@ -224,10 +260,20 @@ impl World {
         let step = dir.signum().as_ivec3();
         let inv = Vec3::new(1.0 / dir.x.abs(), 1.0 / dir.y.abs(), 1.0 / dir.z.abs());
         let frac = origin - origin.floor();
+        // Un eje sin movimiento nunca se cruza (evita 0 × ∞ = NaN).
+        let eje = |d: f32, f: f32, i: f32| {
+            if d == 0.0 {
+                f32::INFINITY
+            } else if d > 0.0 {
+                (1.0 - f) * i
+            } else {
+                f * i
+            }
+        };
         let mut t_max = Vec3::new(
-            if dir.x > 0.0 { 1.0 - frac.x } else { frac.x } * inv.x,
-            if dir.y > 0.0 { 1.0 - frac.y } else { frac.y } * inv.y,
-            if dir.z > 0.0 { 1.0 - frac.z } else { frac.z } * inv.z,
+            eje(dir.x, frac.x, inv.x),
+            eje(dir.y, frac.y, inv.y),
+            eje(dir.z, frac.z, inv.z),
         );
         let mut normal = IVec3::ZERO;
         let mut t = 0.0;

@@ -3,7 +3,7 @@
 Motor de juegos en Rust pensado para que los LLMs creen juegos describiendo el mundo con datos.
 Primer objetivo: un mundo abierto 3D de vóxeles pequeños (12,5 cm) donde casi todo se puede destruir y se puede entrar a cualquier lugar.
 
-## Estado: fase 4 (guiones TypeScript y servidor MCP)
+## Estado: fase 5 (personajes, facciones y zombies)
 
 | Crate | Qué hace |
 | --- | --- |
@@ -15,6 +15,7 @@ Primer objetivo: un mundo abierto 3D de vóxeles pequeños (12,5 cm) donde casi 
 | `motor_render` | Renderer wgpu (Vulkan, Metal, DX12): mallas de chunk en GPU, sol, luz de cielo, niebla y capturas sin ventana |
 | `motor_visor` | Binario `motor-visor`: ventana a pie o volando, armas, escombros con física; `--demo` ejecuta las acciones de la escena solo |
 | `motor_script` | Guiones en TypeScript (V8 vía deno_core): `alIniciar` y `alActualizar`, API `motor.*` en metros, límite de tiempo por llamada |
+| `motor_actores` | Personajes con IA: facciones, vista y oído, deambular, patrullar, perseguir, atacar y huir; zombies que infectan, pandilleros y policías que disparan, civiles que huyen |
 | `motor_juego` | Partida sin ventana (escena + estructuras + guion) que comparten la CLI, el visor y el MCP |
 | `motor_mcp` | Binario `motor-mcp`: servidor MCP para que Claude, Gemini u otra IA cree, pruebe y vea juegos |
 
@@ -114,6 +115,37 @@ La API completa, con tipos y comentarios, sale con `./target/release/motor guia`
 ./target/release/motor-visor ejemplos/torre.json                     # el guion corre cada cuadro
 ```
 
+## Personajes y facciones
+
+Una escena declara facciones y grupos de personajes; el guion los puede crear y mandar:
+
+```json
+"facciones": [
+  { "nombre": "los_del_cerro", "hostiles": ["la_oficina"], "color": [0.85, 0.2, 0.15] },
+  { "nombre": "la_oficina", "color": [0.15, 0.35, 0.85] }
+],
+"actores": [
+  { "tipo": "pandillero", "faccion": "los_del_cerro", "en": [24, 42], "cantidad": 6, "patrulla": [[30, 36], [30, 48]] },
+  { "tipo": "civil", "en": [45, 20], "cantidad": 8, "radio": 8 }
+]
+```
+
+| Tipo | Salud | Arma | Vista | Conducta |
+| --- | --- | --- | --- | --- |
+| `zombie` | 80 | mordida (14) | 22 m, huele a 3 m | deambula lento, persigue rápido; quien muere mordido se levanta como zombie |
+| `pandillero` | 100 | pistola (24, 30 m) | 45 m | pelea por su facción, huye con menos de 30 % |
+| `civil` | 60 | puños | 30 m | huye de zombies, disparos y explosiones |
+| `policia` | 130 | fusil (30, 60 m) | 60 m | como el pandillero, más resistente |
+
+Ven solo lo que no tapa un muro, oyen disparos y explosiones, no se tiran al vacío y no disparan si un aliado está en la línea de tiro. Las balas que fallan rompen vidrio, madera y revoque. Si el jugador hiere a alguien de una facción neutral, esa facción se vuelve hostil con él.
+
+```sh
+./target/release/motor simular ejemplos/guerra.json --segundos 60   # informe: vivos por facción, disparos, muertes
+./target/release/motor-visor ejemplos/guerra.json                    # F para caminar y meterte en la pelea
+```
+
+![Guerra de combos](docs/guerra.png)
+
 ## Servidor MCP (crear juegos con Claude u otra IA)
 
 `motor-mcp` habla MCP por stdio y trabaja dentro de una carpeta de proyecto (no puede salir de ella).
@@ -185,5 +217,5 @@ Prueba: «Usa el motor: haz un edificio de concreto de 5 pisos con columnas de l
 1. Sombras del sol y oclusión ambiental por vóxel.
 2. Agua en el río y vidrio transparente.
 3. Carga de mundo por zonas (streaming) para mapas de kilómetros.
-4. NPCs con IA (facciones, zombies) usando el mismo controlador del personaje.
+4. Rutas inteligentes para los personajes (A* sobre el mapa de vóxeles) y entrar a edificios por las puertas.
 5. Revisar detalles de la destrucción que aún no se ven naturales.

@@ -947,6 +947,19 @@ pub fn capture_with(
     height: u32,
     atmosphere: Atmosphere,
 ) -> Result<CaptureResult, String> {
+    capture_extra(world, camera, width, height, atmosphere, &[])
+}
+
+/// Igual que [`capture_with`], dibujando además mallas sueltas (personajes,
+/// escombros) con su transformación en metros.
+pub fn capture_extra(
+    world: &World,
+    camera: &Camera,
+    width: u32,
+    height: u32,
+    atmosphere: Atmosphere,
+    extra: &[(ChunkMesh, Mat4)],
+) -> Result<CaptureResult, String> {
     let (adapter, device, queue) = headless_device()?;
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let mut renderer = Renderer::new(device.clone(), queue.clone(), format);
@@ -969,7 +982,12 @@ pub fn capture_with(
         texture_binding_view_dimension: None,
     });
     let view = target.create_view(&Default::default());
-    renderer.render(&view, width, height, camera, &[]);
+    let mallas: Vec<GpuMesh> = extra
+        .iter()
+        .filter_map(|(m, t)| renderer.create_mesh(m, *t))
+        .collect();
+    let refs: Vec<&GpuMesh> = mallas.iter().collect();
+    renderer.render(&view, width, height, camera, &refs);
 
     let padded = (width * 4).div_ceil(256) * 256;
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {

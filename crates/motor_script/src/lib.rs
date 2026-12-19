@@ -17,6 +17,8 @@
 use deno_core::{Extension, JsRuntime, OpDecl, OpState, RuntimeOptions, op2, v8};
 use deno_error::JsErrorBox;
 use glam::{IVec3, Vec3};
+use motor_actores::{Actores, Blanco, EventoActor, InfoActor, Orden, Relacion};
+use motor_escena::TipoActor;
 use motor_voxel::estructura::Estructuras;
 use motor_voxel::{CHUNK_SIZE, Explosion, ExplosionResult, Material, VOXEL_SIZE, World};
 use std::sync::Arc;
@@ -39,9 +41,10 @@ pub struct Salida {
 struct Contexto {
     mundo: World,
     estructuras: Estructuras,
+    actores: Actores,
+    eventos: Vec<EventoActor>,
     salida: Salida,
     tiempo: f64,
-    jugador: Option<[f32; 3]>,
 }
 
 fn ctx(state: &mut OpState) -> &mut Contexto {
@@ -106,6 +109,7 @@ fn op_motor_explotar(
         radius: radio.clamp(0.0, 20.0) as f32 / VOXEL_SIZE,
         power: potencia.min(255) as u8,
     };
+    c.actores.explosion(&e, None);
     let r = c.estructuras.explotar(&mut c.mundo, e);
     let n = r.destroyed.len() as u32;
     mezclar(&mut c.salida.cambios, r);
@@ -193,7 +197,226 @@ fn op_motor_tiempo(state: &mut OpState) -> f64 {
 #[op2]
 #[serde]
 fn op_motor_jugador(state: &mut OpState) -> Option<[f32; 3]> {
-    ctx(state).jugador
+    ctx(state)
+        .actores
+        .jugador
+        .as_ref()
+        .filter(|j| j.activo)
+        .map(|j| (j.posicion * VOXEL_SIZE).to_array())
+}
+
+/// Salud del jugador, o -1 si no hay jugador en juego.
+#[op2(fast)]
+fn op_motor_salud_jugador(state: &mut OpState) -> f64 {
+    ctx(state)
+        .actores
+        .jugador
+        .as_ref()
+        .filter(|j| j.activo)
+        .map_or(-1.0, |j| j.salud as f64)
+}
+
+fn tipo_actor(t: &str) -> Result<TipoActor, JsErrorBox> {
+    serde_json::from_value(serde_json::Value::String(t.to_owned())).map_err(|_| {
+        JsErrorBox::type_error(format!(
+            "tipo de actor desconocido \"{t}\" (usa: zombie, pandillero, civil, policia)"
+        ))
+    })
+}
+
+fn blanco(v: &serde_json::Value) -> Result<Blanco, JsErrorBox> {
+    match v {
+        serde_json::Value::String(s) if s == "jugador" => Ok(Blanco::Jugador),
+        serde_json::Value::Number(n) if n.as_u64().is_some() => {
+            Ok(Blanco::Actor(n.as_u64().unwrap_or(0) as u32))
+        }
+        _ => Err(JsErrorBox::type_error(format!(
+            "se esperaba el id de un actor (número) o \"jugador\", llegó: {v}"
+        ))),
+    }
+}
+
+fn punto_vox(c: &Contexto, x: f64, y: f64, z: f64) -> Vec3 {
+    let (vx, vz) = (x as f32 / VOXEL_SIZE, z as f32 / VOXEL_SIZE);
+    let vy = motor_actores::piso(&c.mundo, vx, vz, (y as f32 + 1.0) / VOXEL_SIZE);
+    Vec3::new(vx, vy, vz)
+}
+
+#[op2(fast)]
+#[allow(clippy::too_many_arguments)]
+fn op_motor_aparecer(
+    state: &mut OpState,
+    #[string] tipo: &str,
+    x: f64,
+    y: f64,
+    z: f64,
+    con_y: bool,
+    #[string] faccion: &str,
+    salud: f64,
+) -> Result<u32, JsErrorBox> {
+    let t = tipo_actor(tipo)?;
+    let c = ctx(state);
+    if c.actores.vivos() >= 5000 {
+        return Err(JsErrorBox::range_error("máximo 5000 actores vivos"));
+    }
+    let f = (!faccion.is_empty()).then(|| c.actores.facciones.crear(faccion, None));
+    let id = c.actores.aparecer(
+        &c.mundo,
+        t,
+        Vec3::new(x as f32, 0.0, z as f32),
+        con_y.then_some(y as f32),
+        f,
+    );
+    if salud > 0.0
+        && let Some(a) = c.actores.get_mut(id)
+    {
+        a.salud = salud as f32;
+        a.salud_max = a.salud_max.max(a.salud);
+    }
+    Ok(id)
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct Filtro {
+    tipo: Option<String>,
+    faccion: Option<String>,
+    vivos: Option<bool>,
+    cerca: Option<[f32; 3]>,
+    radio: Option<f32>,
+}
+
+#[op2]
+#[serde]
+fn op_motor_actores(
+    state: &mut OpState,
+    #[serde] filtro: Filtro,
+) -> Result<Vec<InfoActor>, JsErrorBox> {
+    let c = ctx(state);
+    let tipo = filtro.tipo.as_deref().map(tipo_actor).transpose()?;
+    let faccion = filtro.faccion.as_deref().map(|f| c.actores.facciones.id(f));
+    let cerca = filtro.cerca.map(Vec3::from_array);
+    let radio = filtro.radio.unwrap_or(20.0);
+    let vivos = filtro.vivos.unwrap_or(true);
+    Ok(c.actores
+        .lista()
+        .iter()
+        .filter(|a| tipo.is_none_or(|t| a.tipo == t))
+        .filter(|a| faccion.is_none_or(|f| Some(a.faccion) == f))
+        .filter(|a| !vivos || a.vivo())
+        .filter(|a| cerca.is_none_or(|p| (a.cuerpo.posicion * VOXEL_SIZE).distance(p) <= radio))
+        .map(|a| c.actores.info(a))
+        .collect())
+}
+
+#[op2]
+#[serde]
+fn op_motor_actor(state: &mut OpState, id: u32) -> Option<InfoActor> {
+    let c = ctx(state);
+    c.actores.get(id).map(|a| c.actores.info(a))
+}
+
+#[op2(fast)]
+fn op_motor_mover(state: &mut OpState, id: u32, x: f64, y: f64, z: f64) -> bool {
+    let c = ctx(state);
+    let p = punto_vox(c, x, y, z);
+    c.actores
+        .get_mut(id)
+        .map(|a| a.orden = Orden::Ir(p))
+        .is_some()
+}
+
+#[op2]
+fn op_motor_patrullar(state: &mut OpState, id: u32, #[serde] puntos: Vec<[f64; 3]>) -> bool {
+    let c = ctx(state);
+    let pts: Vec<Vec3> = puntos
+        .iter()
+        .take(256)
+        .map(|p| punto_vox(c, p[0], p[1], p[2]))
+        .collect();
+    if pts.is_empty() {
+        return false;
+    }
+    c.actores
+        .get_mut(id)
+        .map(|a| a.orden = Orden::Patrullar(pts, 0))
+        .is_some()
+}
+
+#[op2(fast)]
+fn op_motor_ordenar(state: &mut OpState, id: u32, quieto: bool) -> bool {
+    ctx(state)
+        .actores
+        .get_mut(id)
+        .map(|a| a.orden = if quieto { Orden::Quieto } else { Orden::Libre })
+        .is_some()
+}
+
+#[op2]
+fn op_motor_atacar(
+    state: &mut OpState,
+    id: u32,
+    #[serde] objetivo: serde_json::Value,
+) -> Result<bool, JsErrorBox> {
+    let b = blanco(&objetivo)?;
+    Ok(ctx(state).actores.atacar(id, b))
+}
+
+#[op2]
+fn op_motor_danar(
+    state: &mut OpState,
+    #[serde] objetivo: serde_json::Value,
+    cantidad: f64,
+) -> Result<(), JsErrorBox> {
+    let b = blanco(&objetivo)?;
+    ctx(state).actores.danar(b, cantidad as f32, None);
+    Ok(())
+}
+
+#[op2(fast)]
+fn op_motor_eliminar(state: &mut OpState, id: u32) -> bool {
+    ctx(state).actores.eliminar(id)
+}
+
+#[op2]
+#[string]
+fn op_motor_relacion(
+    state: &mut OpState,
+    #[string] a: &str,
+    #[string] b: &str,
+    #[string] r: &str,
+) -> Result<String, JsErrorBox> {
+    let c = ctx(state);
+    let fa = c.actores.facciones.crear(a, None);
+    let fb = c.actores.facciones.crear(b, None);
+    if !r.is_empty() {
+        let rel = Relacion::desde(r).ok_or_else(|| {
+            JsErrorBox::type_error(format!(
+                "relación desconocida \"{r}\" (usa: aliado, neutral, hostil)"
+            ))
+        })?;
+        c.actores.facciones.fijar(fa, fb, rel);
+    }
+    Ok(match c.actores.facciones.relacion(fa, fb) {
+        Relacion::Aliado => "aliado",
+        Relacion::Neutral => "neutral",
+        Relacion::Hostil => "hostil",
+    }
+    .into())
+}
+
+#[op2(fast)]
+fn op_motor_ruido(state: &mut OpState, x: f64, y: f64, z: f64, radio: f64) {
+    let p = Vec3::new(x as f32, y as f32, z as f32) / VOXEL_SIZE;
+    ctx(state)
+        .actores
+        .ruido(p, radio.clamp(0.0, 500.0) as f32 / VOXEL_SIZE);
+}
+
+#[op2]
+#[serde]
+fn op_motor_eventos(state: &mut OpState) -> Vec<EventoActor> {
+    ctx(state).eventos.clone()
 }
 
 #[op2(fast)]
@@ -213,6 +436,7 @@ const PRELUDIO: &str = r#"
       throw new TypeError("se esperaba un punto [x, y, z] o {x, y, z} en metros, llegó: " + JSON.stringify(p));
     return v;
   };
+  const conVector = (a) => ({ ...a, posicion: { x: a.posicion[0], y: a.posicion[1], z: a.posicion[2] } });
   const texto = (a) => a.map((v) => typeof v === "string" ? v : (() => { try { return JSON.stringify(v); } catch { return String(v); } })()).join(" ");
   globalThis.motor = Object.freeze({
     explotar(p, radio = 1.5, potencia = 6) { const [x, y, z] = xyz(p); return ops.op_motor_explotar(x, y, z, radio, potencia); },
@@ -223,10 +447,41 @@ const PRELUDIO: &str = r#"
     tiempo() { return ops.op_motor_tiempo(); },
     jugador() { const j = ops.op_motor_jugador(); return j ? { x: j[0], y: j[1], z: j[2] } : null; },
     log(...a) { ops.op_motor_log(texto(a)); },
+    saludJugador() { const s = ops.op_motor_salud_jugador(); return s < 0 ? null : s; },
+    aparecer(tipo, p, opciones = {}) {
+      const v = Array.isArray(p) ? p : (p && typeof p === "object" ? [p.x, p.y, p.z] : null);
+      if (!v || (v.length !== 2 && v.length !== 3)) throw new TypeError("aparecer: se esperaba [x, z] o [x, y, z] en metros, llegó: " + JSON.stringify(p));
+      const [x, y, z] = v.length === 2 ? [v[0], 0, v[1]] : v;
+      return ops.op_motor_aparecer(String(tipo), x, y, z, v.length === 3 && Number.isFinite(y), String(opciones.faccion ?? ""), Number(opciones.salud ?? 0));
+    },
+    actores(filtro = {}) {
+      const f = { ...filtro };
+      if (f.cerca !== undefined) f.cerca = xyz(f.cerca);
+      return ops.op_motor_actores(f).map(conVector);
+    },
+    actor(id) { const a = ops.op_motor_actor(id); return a ? conVector(a) : null; },
+    mover(id, p) { const [x, y, z] = xyz(p); return ops.op_motor_mover(id, x, y, z); },
+    patrullar(id, puntos) { return ops.op_motor_patrullar(id, puntos.map(xyz)); },
+    quieto(id) { return ops.op_motor_ordenar(id, true); },
+    libre(id) { return ops.op_motor_ordenar(id, false); },
+    atacar(id, objetivo) { return ops.op_motor_atacar(id, objetivo); },
+    danar(objetivo, cantidad) { ops.op_motor_danar(objetivo, cantidad); },
+    curar(objetivo, cantidad) { ops.op_motor_danar(objetivo, -Math.abs(cantidad)); },
+    eliminar(id) { return ops.op_motor_eliminar(id); },
+    relacion(a, b, r) { return ops.op_motor_relacion(String(a), String(b), r === undefined ? "" : String(r)); },
+    ruido(p, radio = 40) { const [x, y, z] = xyz(p); ops.op_motor_ruido(x, y, z, radio); },
+    eventos() { return ops.op_motor_eventos(); },
   });
   globalThis.console = Object.freeze({ log: motor.log, info: motor.log, warn: motor.log, error: motor.log, debug: motor.log });
 })();
 "#;
+
+/// Lo que el guion puede tocar durante una llamada.
+pub struct Juego<'a> {
+    pub mundo: &'a mut World,
+    pub estructuras: &'a mut Estructuras,
+    pub actores: &'a mut Actores,
+}
 
 /// Un guion cargado y listo para ejecutar.
 pub struct Guion {
@@ -311,6 +566,19 @@ impl Guion {
             op_motor_tiempo(),
             op_motor_jugador(),
             op_motor_log(),
+            op_motor_salud_jugador(),
+            op_motor_aparecer(),
+            op_motor_actores(),
+            op_motor_actor(),
+            op_motor_mover(),
+            op_motor_patrullar(),
+            op_motor_ordenar(),
+            op_motor_atacar(),
+            op_motor_danar(),
+            op_motor_eliminar(),
+            op_motor_relacion(),
+            op_motor_ruido(),
+            op_motor_eventos(),
         ];
         let ext = Extension {
             name: "motor",
@@ -324,9 +592,10 @@ impl Guion {
         rt.op_state().borrow_mut().put(Contexto {
             mundo: World::new(),
             estructuras: Estructuras::new(),
+            actores: Actores::new(),
+            eventos: Vec::new(),
             salida: Salida::default(),
             tiempo: 0.0,
-            jugador: None,
         });
         // Vigilante: corta una llamada que se pasa del límite.
         let plazo = Arc::new(AtomicU64::new(0));
@@ -389,23 +658,26 @@ impl Guion {
     }
 
     /// Pone el mundo en el contexto del guion durante una llamada.
-    fn prestar(&mut self, mundo: &mut World, estructuras: &mut Estructuras, jugador: Option<Vec3>) {
+    fn prestar(&mut self, j: &mut Juego, eventos: Vec<EventoActor>) {
         let st = self.rt.op_state();
         let mut st = st.borrow_mut();
         let c = st.borrow_mut::<Contexto>();
-        std::mem::swap(&mut c.mundo, mundo);
-        std::mem::swap(&mut c.estructuras, estructuras);
+        std::mem::swap(&mut c.mundo, j.mundo);
+        std::mem::swap(&mut c.estructuras, j.estructuras);
+        std::mem::swap(&mut c.actores, j.actores);
+        c.eventos = eventos;
         c.tiempo = self.tiempo;
-        c.jugador = jugador.map(|p| p.to_array());
         c.salida = Salida::default();
     }
 
-    fn devolver(&mut self, mundo: &mut World, estructuras: &mut Estructuras) -> Salida {
+    fn devolver(&mut self, j: &mut Juego) -> Salida {
         let st = self.rt.op_state();
         let mut st = st.borrow_mut();
         let c = st.borrow_mut::<Contexto>();
-        std::mem::swap(&mut c.mundo, mundo);
-        std::mem::swap(&mut c.estructuras, estructuras);
+        std::mem::swap(&mut c.mundo, j.mundo);
+        std::mem::swap(&mut c.estructuras, j.estructuras);
+        std::mem::swap(&mut c.actores, j.actores);
+        c.eventos.clear();
         let mut salida = std::mem::take(&mut c.salida);
         let d = &mut salida.cambios.dirty_chunks;
         d.sort_by_key(|k| (k.y, k.z, k.x));
@@ -417,44 +689,36 @@ impl Guion {
     /// con el mundo prestado durante la llamada.
     fn llamar(
         &mut self,
-        mundo: &mut World,
-        estructuras: &mut Estructuras,
-        jugador: Option<Vec3>,
+        j: &mut Juego,
+        eventos: Vec<EventoActor>,
         llamada: String,
     ) -> Result<Salida, String> {
-        self.prestar(mundo, estructuras, jugador);
+        self.prestar(j, eventos);
         let r = self.ejecutar_js("<llamada>", llamada);
-        let salida = self.devolver(mundo, estructuras);
+        let salida = self.devolver(j);
         r.map(|_| salida)
     }
 
-    pub fn al_iniciar(
-        &mut self,
-        mundo: &mut World,
-        estructuras: &mut Estructuras,
-        jugador: Option<Vec3>,
-    ) -> Result<Salida, String> {
+    pub fn al_iniciar(&mut self, j: &mut Juego) -> Result<Salida, String> {
         self.llamar(
-            mundo,
-            estructuras,
-            jugador,
+            j,
+            Vec::new(),
             "typeof alIniciar === 'function' && alIniciar();".into(),
         )
     }
 
     /// Avanza el tiempo de juego `dt` segundos y llama a `alActualizar(dt)`.
+    /// `eventos` son los de los actores desde la llamada anterior (`motor.eventos()`).
     pub fn al_actualizar(
         &mut self,
-        mundo: &mut World,
-        estructuras: &mut Estructuras,
-        jugador: Option<Vec3>,
+        j: &mut Juego,
+        eventos: Vec<EventoActor>,
         dt: f32,
     ) -> Result<Salida, String> {
         self.tiempo += dt as f64;
         self.llamar(
-            mundo,
-            estructuras,
-            jugador,
+            j,
+            eventos,
             format!("typeof alActualizar === 'function' && alActualizar({dt});"),
         )
     }
@@ -462,13 +726,8 @@ impl Guion {
     /// Evalúa una expresión y devuelve su valor como JSON (para pruebas y para
     /// que una IA inspeccione el estado del guion). El mundo se presta durante
     /// la evaluación, como en las demás llamadas.
-    pub fn evaluar(
-        &mut self,
-        mundo: &mut World,
-        estructuras: &mut Estructuras,
-        expr: &str,
-    ) -> Result<String, String> {
-        self.prestar(mundo, estructuras, None);
+    pub fn evaluar(&mut self, j: &mut Juego, expr: &str) -> Result<String, String> {
+        self.prestar(j, Vec::new());
         let _dentro = self.tokio.enter();
         let codigo = format!(
             "(() => {{ try {{ return JSON.stringify({expr}); }} catch (e) {{ return JSON.stringify('error: ' + String(e)); }} }})()"
@@ -488,7 +747,7 @@ impl Guion {
                 Err(e.to_string())
             }
         };
-        self.devolver(mundo, estructuras);
+        self.devolver(j);
         texto
     }
 }
@@ -496,6 +755,21 @@ impl Guion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct J;
+    impl J {
+        fn de<'a>(
+            mundo: &'a mut World,
+            estructuras: &'a mut Estructuras,
+            actores: &'a mut Actores,
+        ) -> Juego<'a> {
+            Juego {
+                mundo,
+                estructuras,
+                actores,
+            }
+        }
+    }
 
     fn suelo() -> World {
         let mut w = World::new();
@@ -522,7 +796,8 @@ mod tests {
         let mut g = Guion::cargar("juego.ts", ts, Duration::from_millis(500)).unwrap();
         let mut w = suelo();
         let mut e = Estructuras::new();
-        let s = g.al_iniciar(&mut w, &mut e, None).unwrap();
+        let mut act = Actores::new();
+        let s = g.al_iniciar(&mut J::de(&mut w, &mut e, &mut act)).unwrap();
         assert_eq!(s.registro, vec!["hola {\"n\":1}"]);
         assert!(!s.cambios.dirty_chunks.is_empty());
         assert_eq!(
@@ -530,12 +805,20 @@ mod tests {
             "ladrillo"
         );
         for _ in 0..3 {
-            g.al_actualizar(&mut w, &mut e, None, 0.1).unwrap();
+            g.al_actualizar(&mut J::de(&mut w, &mut e, &mut act), Vec::new(), 0.1)
+                .unwrap();
         }
-        assert_eq!(g.evaluar(&mut w, &mut e, "veces").unwrap(), "3");
         assert_eq!(
-            g.evaluar(&mut w, &mut e, "motor.material([3, 1, 3])")
+            g.evaluar(&mut J::de(&mut w, &mut e, &mut act), "veces")
                 .unwrap(),
+            "3"
+        );
+        assert_eq!(
+            g.evaluar(
+                &mut J::de(&mut w, &mut e, &mut act),
+                "motor.material([3, 1, 3])"
+            )
+            .unwrap(),
             "\"ladrillo\""
         );
     }
@@ -551,10 +834,16 @@ mod tests {
             Material::Concreto,
         );
         let mut e = Estructuras::new();
-        let s = g.al_actualizar(&mut w, &mut e, None, 0.1).unwrap();
+        let mut act = Actores::new();
+        let s = g
+            .al_actualizar(&mut J::de(&mut w, &mut e, &mut act), Vec::new(), 0.1)
+            .unwrap();
         assert!(s.cambios.destroyed.is_empty());
-        g.al_actualizar(&mut w, &mut e, None, 0.1).unwrap();
-        let s = g.al_actualizar(&mut w, &mut e, None, 0.1).unwrap();
+        g.al_actualizar(&mut J::de(&mut w, &mut e, &mut act), Vec::new(), 0.1)
+            .unwrap();
+        let s = g
+            .al_actualizar(&mut J::de(&mut w, &mut e, &mut act), Vec::new(), 0.1)
+            .unwrap();
         assert!(!s.cambios.destroyed.is_empty());
     }
 
@@ -564,14 +853,71 @@ mod tests {
         let mut g = Guion::cargar("c.ts", ts, Duration::from_millis(100)).unwrap();
         let mut w = suelo();
         let mut e = Estructuras::new();
+        let mut act = Actores::new();
         let t = Instant::now();
-        let r = g.al_actualizar(&mut w, &mut e, None, 0.1);
+        let r = g.al_actualizar(&mut J::de(&mut w, &mut e, &mut act), Vec::new(), 0.1);
         assert!(r.err().unwrap().contains("bucle infinito"));
         assert!(t.elapsed() < Duration::from_secs(2));
         // El guion sigue usable después.
-        assert_eq!(g.evaluar(&mut w, &mut e, "1 + 1").unwrap(), "2");
+        assert_eq!(
+            g.evaluar(&mut J::de(&mut w, &mut e, &mut act), "1 + 1")
+                .unwrap(),
+            "2"
+        );
         // Y el mundo volvió a su dueño.
         assert!(w.get(IVec3::ZERO).is_solid());
+    }
+
+    #[test]
+    fn actores_desde_el_guion() {
+        let ts = r#"
+            let z = 0;
+            export function alIniciar() {
+              motor.relacion("rojos", "azules", "hostil");
+              z = motor.aparecer("zombie", [2, 2]);
+              motor.aparecer("pandillero", [10, 0, 10], { faccion: "rojos", salud: 50 });
+            }
+            export function alActualizar() {
+              for (const e of motor.eventos()) if (e.tipo === "muerte") motor.log("murió", e.id);
+            }
+        "#;
+        let mut g = Guion::cargar("f.ts", ts, Duration::from_millis(500)).unwrap();
+        let mut w = suelo();
+        let mut e = Estructuras::new();
+        let mut act = Actores::new();
+        g.al_iniciar(&mut J::de(&mut w, &mut e, &mut act)).unwrap();
+        assert_eq!(act.lista().len(), 2);
+        assert_eq!(
+            g.evaluar(
+                &mut J::de(&mut w, &mut e, &mut act),
+                "motor.actores({ faccion: 'rojos' })[0].salud"
+            )
+            .unwrap(),
+            "50"
+        );
+        assert_eq!(
+            g.evaluar(
+                &mut J::de(&mut w, &mut e, &mut act),
+                "motor.relacion('azules', 'rojos')"
+            )
+            .unwrap(),
+            "\"hostil\""
+        );
+        g.evaluar(&mut J::de(&mut w, &mut e, &mut act), "motor.danar(z, 500)")
+            .unwrap();
+        let ev = act.tomar_eventos();
+        assert_eq!(ev.len(), 1);
+        let s = g
+            .al_actualizar(&mut J::de(&mut w, &mut e, &mut act), ev, 0.1)
+            .unwrap();
+        assert_eq!(s.registro, vec!["murió 1"]);
+        let err = g
+            .evaluar(
+                &mut J::de(&mut w, &mut e, &mut act),
+                "motor.aparecer('dragon', [0, 0])",
+            )
+            .unwrap();
+        assert!(err.contains("tipo de actor desconocido"), "{err}");
     }
 
     #[test]
@@ -592,7 +938,11 @@ mod tests {
         .unwrap();
         let mut w = suelo();
         let mut es = Estructuras::new();
-        let e = g.al_iniciar(&mut w, &mut es, None).err().unwrap();
+        let mut act = Actores::new();
+        let e = g
+            .al_iniciar(&mut J::de(&mut w, &mut es, &mut act))
+            .err()
+            .unwrap();
         assert!(e.contains("material desconocido"), "{e}");
     }
 }

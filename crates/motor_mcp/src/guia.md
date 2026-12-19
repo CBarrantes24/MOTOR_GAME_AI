@@ -29,6 +29,24 @@ Describe el mundo inicial. Su esquema completo lo da la herramienta
   `motor mapa descargar`).
 - `acciones`: explosiones que se aplican al empezar (útil para probar destrucción).
 - `script`: ruta del guion, relativa al archivo de escena.
+- `facciones`: pandillas o clanes con sus `hostiles` y `aliados` (y `color` de
+  ropa). Ya existen `jugador`, `zombies` (hostiles con todos), `civiles`,
+  `policia` y `pandilla`.
+- `actores`: grupos de personajes que aparecen al empezar:
+  `{"tipo": "zombie" | "pandillero" | "civil" | "policia", "en": [x, z],
+  "cantidad": 5, "radio": 3, "faccion": "...", "patrulla": [[x, z], ...]}`.
+
+## Personajes
+
+Cada personaje tiene la física del jugador (gravedad 9,81 m/s², escalones,
+puertas) y una IA: ve enemigos si nada sólido tapa la vista, oye disparos y
+explosiones, deambula, patrulla, persigue, ataca y huye. Los zombies muerden
+y quien muere mordido se levanta como zombie a los 6 s. Los pandilleros
+(pistola) y la policía (fusil) disparan; las balas que fallan rompen vidrio,
+madera y revoque. Los civiles huyen. Si el jugador hiere a alguien de una
+facción neutral, esa facción se vuelve hostil con él.
+`simular` informa cuántos quedan vivos por facción, disparos, mordidas y las
+muertes; `captura` los dibuja.
 
 ## 2. El guion (TypeScript)
 
@@ -41,7 +59,11 @@ Un solo archivo `.ts`, sin `import`. El motor llama a estas funciones si existen
 El objeto global `motor` es la API (tipos completos en `api_guion`):
 `explotar(p, radio, potencia)`, `material(p)`, `poner(p, material)`,
 `caja(min, max, material)`, `alturaSuelo(x, z)`, `tiempo()`, `jugador()`,
-`log(...)`. Las variables globales del archivo guardan el estado entre cuadros.
+`log(...)`, y para personajes `aparecer(tipo, p, {faccion})`, `actores(filtro)`,
+`actor(id)`, `mover`, `patrullar`, `quieto`, `libre`, `atacar`, `danar`,
+`curar`, `eliminar`, `relacion(a, b, "hostil")`, `ruido(p, radio)`,
+`eventos()` (muertes, infecciones, disparos de este cuadro) y `saludJugador()`.
+Las variables globales del archivo guardan el estado entre cuadros.
 
 Cada llamada tiene un límite de 250 ms: un bucle infinito se corta y se
 informa como error, sin colgar el juego.

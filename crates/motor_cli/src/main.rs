@@ -264,27 +264,35 @@ fn captura(args: &[String]) -> Result<(), String> {
         None => camara_por_defecto(&escena),
     };
     let t = Instant::now();
-    let mundo = if args.iter().any(|a| a == "--con-acciones") {
+    let (mundo, mallas) = if args.iter().any(|a| a == "--con-acciones") {
         // Como en el juego: guion, acciones, unos segundos y que caiga todo.
         let base = motor_juego::base_de(std::path::Path::new(args.get(1).unwrap()));
         let mut p = motor_juego::Partida::nueva(escena.clone(), &base)?;
         for a in &escena.acciones {
-            let r = p.estructuras.explotar(&mut p.mundo, a.to_explosion());
+            let r = p.explotar(a.to_explosion());
             for d in &r.debris {
                 p.mundo.settle_debris(d);
             }
         }
         let seg: f32 = opcion(args, "--segundos")
             .map(|s| s.parse().unwrap_or(0.0))
-            .unwrap_or(if p.guion.is_some() { 10.0 } else { 0.0 });
+            .unwrap_or(if p.guion.is_some() || !p.actores.lista().is_empty() {
+                10.0
+            } else {
+                0.0
+            });
         p.avanzar(seg);
         derrumbar(&mut p.estructuras, &mut p.mundo);
         for e in &p.errores {
             eprintln!("guion: {e}");
         }
-        p.mundo
+        let mallas = p.mallas_actores();
+        (p.mundo, mallas)
     } else {
-        escena.construir()
+        let mundo = escena.construir();
+        let actores = motor_actores::Actores::desde_escena(&escena, &mundo);
+        let mallas = motor_juego::mallas_actores(&actores);
+        (mundo, mallas)
     };
     let mut atm = motor_render::Atmosphere::default();
     if let Some(n) = opcion(args, "--niebla") {
@@ -297,7 +305,7 @@ fn captura(args: &[String]) -> Result<(), String> {
         atm.fog_end = fin;
         atm.fog_start = fin * 0.2;
     }
-    let cap = motor_render::capture_with(&mundo, &camara, ancho, alto, atm)?;
+    let cap = motor_render::capture_extra(&mundo, &camara, ancho, alto, atm, &mallas)?;
     cap.save_png(std::path::Path::new(salida))?;
     imprimir(&serde_json::json!({
         "ok": true,

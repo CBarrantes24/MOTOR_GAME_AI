@@ -2,8 +2,9 @@
 //! simular la física y sacar capturas. Lo usan la CLI (`motor`) y el
 //! servidor MCP (`motor-mcp`), para que una IA pueda crear y probar juegos.
 
+use motor_actores::{Actores, EventoActor, Resumen};
 use motor_escena::Escena;
-use motor_script::Guion;
+use motor_script::{Guion, Juego};
 use motor_voxel::estructura::Estructuras;
 use motor_voxel::{World, mesh};
 use serde::Serialize;
@@ -44,7 +45,11 @@ pub struct Partida {
     pub escena: Escena,
     pub mundo: World,
     pub estructuras: Estructuras,
+    /// Personajes (zombies, pandilleros, civiles, policías).
+    pub actores: Actores,
     pub guion: Option<Guion>,
+    /// Eventos de los actores que importan (muertes, infecciones…), con su segundo.
+    pub eventos: Vec<(f32, EventoActor)>,
     /// Segundos de juego simulados.
     pub tiempo: f32,
     /// Lo que escribió el guion (`motor.log`).
@@ -58,20 +63,38 @@ impl Partida {
     pub fn nueva(escena: Escena, base: &Path) -> Result<Self, String> {
         let guion = cargar_guion(&escena, base)?;
         let mundo = escena.construir();
+        let actores = Actores::desde_escena(&escena, &mundo);
         let mut p = Partida {
             escena,
             mundo,
             estructuras: Estructuras::new(),
+            actores,
             guion,
+            eventos: Vec::new(),
             tiempo: 0.0,
             registro: Vec::new(),
             errores: Vec::new(),
         };
         if let Some(g) = &mut p.guion {
-            let r = g.al_iniciar(&mut p.mundo, &mut p.estructuras, None);
+            let r = g.al_iniciar(&mut Juego {
+                mundo: &mut p.mundo,
+                estructuras: &mut p.estructuras,
+                actores: &mut p.actores,
+            });
             p.recibir(r);
         }
         Ok(p)
+    }
+
+    /// Explosión que además hiere a los personajes cercanos.
+    pub fn explotar(&mut self, e: motor_voxel::Explosion) -> motor_voxel::ExplosionResult {
+        self.actores.explosion(&e, None);
+        self.estructuras.explotar(&mut self.mundo, e)
+    }
+
+    /// Mallas de los personajes (metros) para dibujarlos en una captura.
+    pub fn mallas_actores(&self) -> Vec<(mesh::ChunkMesh, glam::Mat4)> {
+        mallas_actores(&self.actores)
     }
 
     fn recibir(&mut self, r: Result<motor_script::Salida, String>) {
@@ -102,10 +125,30 @@ impl Partida {
                     self.mundo.settle_debris(d);
                 }
             }
+            let r = self
+                .actores
+                .paso(&mut self.mundo, &mut self.estructuras, DT);
+            for d in &r.debris {
+                self.mundo.settle_debris(d);
+            }
+            let eventos = self.actores.tomar_eventos();
+            for e in &eventos {
+                if !matches!(e, EventoActor::Disparo { .. }) && self.eventos.len() < 5000 {
+                    self.eventos.push((self.tiempo, e.clone()));
+                }
+            }
             if self.errores.len() < 20
                 && let Some(g) = &mut self.guion
             {
-                let r = g.al_actualizar(&mut self.mundo, &mut self.estructuras, None, DT);
+                let r = g.al_actualizar(
+                    &mut Juego {
+                        mundo: &mut self.mundo,
+                        estructuras: &mut self.estructuras,
+                        actores: &mut self.actores,
+                    },
+                    eventos,
+                    DT,
+                );
                 self.recibir(r);
             }
             self.tiempo += DT;
@@ -115,8 +158,31 @@ impl Partida {
     /// Evalúa una expresión JavaScript en el guion (para inspeccionar su estado).
     pub fn evaluar(&mut self, expr: &str) -> Result<String, String> {
         let g = self.guion.as_mut().ok_or("la escena no tiene guion")?;
-        g.evaluar(&mut self.mundo, &mut self.estructuras, expr)
+        g.evaluar(
+            &mut Juego {
+                mundo: &mut self.mundo,
+                estructuras: &mut self.estructuras,
+                actores: &mut self.actores,
+            },
+            expr,
+        )
     }
+}
+
+/// Mallas de los personajes (metros), una por actor, para capturas.
+pub fn mallas_actores(a: &Actores) -> Vec<(mesh::ChunkMesh, glam::Mat4)> {
+    let mut cache: std::collections::HashMap<(motor_escena::TipoActor, u16), mesh::ChunkMesh> =
+        Default::default();
+    a.lista()
+        .iter()
+        .map(|x| {
+            let m = cache
+                .entry((x.tipo, x.faccion))
+                .or_insert_with(|| motor_actores::malla(x.tipo, a.facciones.color(x.faccion)))
+                .clone();
+            (m, x.transformacion())
+        })
+        .collect()
 }
 
 /// Opciones de [`simular`].
@@ -159,10 +225,22 @@ pub struct Informe {
     /// Lo que hizo el guion TypeScript, si la escena tiene uno.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub guion: Option<InformeGuion>,
+    /// Personajes: quién queda vivo por facción, disparos, mordidas y lo que pasó.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actores: Option<InformeActores>,
     pub mundo_final: Estado,
     pub malla: Option<Malla>,
     /// Tiempos medidos; varían entre máquinas. El resto del informe es determinista.
     pub tiempos_ms: Tiempos,
+}
+
+#[derive(Serialize)]
+pub struct InformeActores {
+    pub segundos: f32,
+    pub resumen: Resumen,
+    /// Últimos eventos (muertes, infecciones…) con el segundo en que pasaron.
+    pub eventos: Vec<serde_json::Value>,
+    pub eventos_omitidos: usize,
 }
 
 #[derive(Serialize)]
@@ -273,7 +351,7 @@ pub fn simular(e: &Escena, base: &Path, op: &Opciones) -> Result<Informe, String
     let mut t_acciones = Vec::new();
     for (indice, a) in e.acciones.iter().enumerate() {
         let t = Instant::now();
-        let r = p.estructuras.explotar(&mut p.mundo, a.to_explosion());
+        let r = p.explotar(a.to_explosion());
         let w = &mut p.mundo;
         let caidas: Vec<i32> = r.debris.iter().map(|d| w.settle_debris(d).0).collect();
         t_acciones.push(ms(t));
@@ -302,7 +380,11 @@ pub fn simular(e: &Escena, base: &Path, op: &Opciones) -> Result<Informe, String
 
     let segundos = op
         .segundos
-        .unwrap_or(if p.guion.is_some() { 10.0 } else { 0.0 });
+        .unwrap_or(if p.guion.is_some() || !p.actores.lista().is_empty() {
+            10.0
+        } else {
+            0.0
+        });
     let t = Instant::now();
     p.avanzar(segundos);
     let t_guion = ms(t);
@@ -353,6 +435,25 @@ pub fn simular(e: &Escena, base: &Path, op: &Opciones) -> Result<Informe, String
         }
     });
 
+    let actores = (!p.actores.lista().is_empty() || !p.eventos.is_empty()).then(|| {
+        let n = p.eventos.len();
+        InformeActores {
+            segundos: (p.tiempo * 100.0).round() / 100.0,
+            resumen: p.actores.resumen(),
+            eventos: p.eventos[n.saturating_sub(100)..]
+                .iter()
+                .map(|(t, ev)| {
+                    let mut v = serde_json::to_value(ev).unwrap_or_default();
+                    if let Some(o) = v.as_object_mut() {
+                        o.insert("segundo".into(), ((t * 10.0).round() / 10.0).into());
+                    }
+                    v
+                })
+                .collect(),
+            eventos_omitidos: n.saturating_sub(100),
+        }
+    });
+
     Ok(Informe {
         ok: p.errores.is_empty(),
         nombre: e.nombre.clone(),
@@ -360,6 +461,7 @@ pub fn simular(e: &Escena, base: &Path, op: &Opciones) -> Result<Informe, String
         acciones,
         derrumbe,
         guion,
+        actores,
         mundo_final: estado(w),
         malla,
         tiempos_ms: Tiempos {

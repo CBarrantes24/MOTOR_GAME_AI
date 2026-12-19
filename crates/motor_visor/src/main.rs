@@ -16,7 +16,9 @@
 //!   1 / 2 / 3            disparo / granada / carga de demolición
 
 use glam::{Mat4, Vec2, Vec3};
+use motor_actores::{Actores, Blanco, EventoActor};
 use motor_escena::Escena;
+use motor_escena::TipoActor;
 use motor_fisica::{Escombros, Evento, Intencion, Personaje};
 use motor_render::{Camera, GpuMesh, Renderer};
 use motor_voxel::estructura::Estructuras;
@@ -57,6 +59,12 @@ struct Estado {
     guion: Option<motor_script::Guion>,
     errores_guion: u32,
     mallas_escombros: HashMap<u64, GpuMesh>,
+    actores: Actores,
+    mallas_actores: HashMap<u32, (GpuMesh, TipoActor, u16)>,
+    /// Trazos de bala (malla y segundos que le quedan).
+    trazos: Vec<(GpuMesh, f32)>,
+    inicio: Vec3,
+    reaparecer: Option<f32>,
     ultimo: Instant,
     fps_t: Instant,
     fps_frames: u32,
@@ -120,9 +128,14 @@ impl App {
         // Guion TypeScript de la escena: se carga y corre `alIniciar` antes de
         // preparar el render, por si construye cosas.
         let mut estructuras = Estructuras::new();
+        let mut actores = Actores::desde_escena(&self.escena, &mundo);
         let mut guion = motor_juego::cargar_guion(&self.escena, &self.base)?;
         if let Some(g) = &mut guion {
-            match g.al_iniciar(&mut mundo, &mut estructuras, None) {
+            match g.al_iniciar(&mut motor_script::Juego {
+                mundo: &mut mundo,
+                estructuras: &mut estructuras,
+                actores: &mut actores,
+            }) {
                 Ok(s) => {
                     for d in &s.cambios.debris {
                         mundo.settle_debris(d);
@@ -156,6 +169,7 @@ impl App {
             }
             None => (Personaje::new(pos / VOXEL_SIZE), false),
         };
+        let pos_inicio = personaje.posicion;
         Ok(Estado {
             window,
             surface,
@@ -175,6 +189,11 @@ impl App {
             guion,
             errores_guion: 0,
             mallas_escombros: HashMap::new(),
+            inicio: pos_inicio,
+            actores,
+            mallas_actores: HashMap::new(),
+            trazos: Vec::new(),
+            reaparecer: None,
             ultimo: Instant::now(),
             fps_t: Instant::now(),
             fps_frames: 0,
@@ -207,17 +226,33 @@ impl Estado {
 
     fn disparar(&mut self) {
         let origen = self.camara.voxel_position();
-        let Some((hit, _)) = self
+        let dir = self.camara.forward();
+        let max = 300.0 / VOXEL_SIZE;
+        self.actores.ruido(origen, 60.0 / VOXEL_SIZE);
+        let muro = self
             .mundo
-            .raycast(origen, self.camara.forward(), 300.0 / VOXEL_SIZE)
-        else {
-            return;
-        };
+            .raycast(origen, dir, max)
+            .map(|(p, _)| (p, (p.as_vec3() + Vec3::splat(0.5) - origen).length()));
+        let tope = muro.map_or(max, |(_, t)| t);
         let (nombre, radio, potencia) = ARMAS[self.arma];
+        let centro = match self.actores.rayo(origen, dir, tope, Some(Blanco::Jugador)) {
+            Some((b, t)) => {
+                // Bala directa al personaje; la granada o la carga además explotan ahí.
+                self.actores.danar(b, 40.0, Some(Blanco::Jugador));
+                if self.arma == 0 {
+                    return;
+                }
+                origen + dir * t
+            }
+            None => match muro {
+                Some((p, _)) => p.as_vec3() + Vec3::splat(0.5),
+                None => return,
+            },
+        };
         self.explotar(
             nombre,
             Explosion {
-                center: hit.as_vec3() + Vec3::splat(0.5),
+                center: centro,
                 radius: radio / VOXEL_SIZE,
                 power: potencia,
             },
@@ -229,6 +264,7 @@ impl Estado {
         let centro = e.center;
         // La explosión pasa por el modelo estructural: mide cargas antes y después
         // y deja en cola el daño progresivo de los muros y columnas afectados.
+        self.actores.explosion(&e, Some(Blanco::Jugador));
         let r = self.estructuras.explotar(&mut self.mundo, e);
         let (destruidos, sueltos) = self.aplicar(r, Some(centro));
         println!(
@@ -323,12 +359,30 @@ impl Estado {
             self.camara.position += mov.normalize_or_zero() * 12.0 * rapido * dt;
         }
 
+        // Personajes: IA, física y combate.
+        let vivo = self.actores.jugador.as_ref().is_none_or(|j| j.salud > 0.0);
+        self.actores
+            .fijar_jugador(self.personaje.posicion, self.caminando && vivo);
+        let r = self
+            .actores
+            .paso(&mut self.mundo, &mut self.estructuras, dt);
+        self.aplicar(r, None);
+        let mut eventos = self.actores.tomar_eventos();
+        self.mostrar_eventos(&eventos, dt);
+
         // Guion de juego: `alActualizar(dt)` con el mundo prestado.
         if self.errores_guion < 20
             && let Some(g) = &mut self.guion
         {
-            let jugador = self.caminando.then(|| self.personaje.posicion * VOXEL_SIZE);
-            match g.al_actualizar(&mut self.mundo, &mut self.estructuras, jugador, dt) {
+            match g.al_actualizar(
+                &mut motor_script::Juego {
+                    mundo: &mut self.mundo,
+                    estructuras: &mut self.estructuras,
+                    actores: &mut self.actores,
+                },
+                std::mem::take(&mut eventos),
+                dt,
+            ) {
                 Ok(s) => {
                     for l in &s.registro {
                         println!("[guion] {l}");
@@ -336,6 +390,7 @@ impl Estado {
                     self.aplicar(s.cambios, None);
                 }
                 Err(e) => {
+                    eventos = Vec::new();
                     self.errores_guion += 1;
                     eprintln!("[guion] error: {e}");
                     if self.errores_guion == 20 {
@@ -379,6 +434,80 @@ impl Estado {
                 self.renderer.set_transform(malla, m);
             }
         }
+        self.sincronizar_actores();
+        let _ = eventos;
+    }
+
+    /// Crea, mueve o quita las mallas de los personajes.
+    fn sincronizar_actores(&mut self) {
+        let mut vistos = HashSet::new();
+        for a in self.actores.lista() {
+            vistos.insert(a.id);
+            let rehacer = match self.mallas_actores.get(&a.id) {
+                Some((_, t, f)) => *t != a.tipo || *f != a.faccion,
+                None => true,
+            };
+            if rehacer {
+                let m = motor_actores::malla(a.tipo, self.actores.facciones.color(a.faccion));
+                if let Some(g) = self.renderer.create_mesh(&m, a.transformacion()) {
+                    self.mallas_actores.insert(a.id, (g, a.tipo, a.faccion));
+                }
+            } else if let Some((g, _, _)) = self.mallas_actores.get(&a.id) {
+                self.renderer.set_transform(g, a.transformacion());
+            }
+        }
+        self.mallas_actores.retain(|id, _| vistos.contains(id));
+    }
+
+    /// Muestra en consola lo importante, dibuja los trazos de bala y maneja la
+    /// muerte del jugador.
+    fn mostrar_eventos(&mut self, eventos: &[EventoActor], dt: f32) {
+        for t in &mut self.trazos {
+            t.1 -= dt;
+        }
+        self.trazos.retain(|t| t.1 > 0.0);
+        for e in eventos {
+            match e {
+                EventoActor::Disparo { desde, hasta, .. } => {
+                    if self.trazos.len() < 64 {
+                        let m = trazo(Vec3::from_array(*desde), Vec3::from_array(*hasta));
+                        if let Some(g) = self.renderer.create_mesh(&m, Mat4::IDENTITY) {
+                            self.trazos.push((g, 0.08));
+                        }
+                    }
+                }
+                EventoActor::Muerte {
+                    clase,
+                    faccion,
+                    por,
+                    ..
+                } => {
+                    let quien = match por {
+                        Some(Blanco::Jugador) => " (lo mataste tú)".to_string(),
+                        Some(Blanco::Actor(id)) => format!(" (por #{id})"),
+                        None => String::new(),
+                    };
+                    println!("muere un {clase:?} de {faccion}{quien}");
+                }
+                EventoActor::Infeccion { id, .. } => println!("#{id} se levantó como zombie"),
+                EventoActor::JugadorMuerto { .. } => {
+                    println!("¡Te mataron! Reapareces en 3 s.");
+                    self.reaparecer = Some(3.0);
+                }
+                _ => {}
+            }
+        }
+        if let Some(t) = &mut self.reaparecer {
+            *t -= dt;
+            if *t <= 0.0 {
+                self.reaparecer = None;
+                self.personaje.posicion = self.inicio;
+                self.personaje.velocidad = Vec3::ZERO;
+                if let Some(j) = &mut self.actores.jugador {
+                    j.salud = j.salud_max;
+                }
+            }
+        }
     }
 
     fn dibujar(&mut self) {
@@ -391,7 +520,12 @@ impl Estado {
             }
         };
         let view = frame.texture.create_view(&Default::default());
-        let extra: Vec<&GpuMesh> = self.mallas_escombros.values().collect();
+        let extra: Vec<&GpuMesh> = self
+            .mallas_escombros
+            .values()
+            .chain(self.mallas_actores.values().map(|m| &m.0))
+            .chain(self.trazos.iter().map(|t| &t.0))
+            .collect();
         // Streaming: cargar lo que se ve desde aquí y soltar lo lejano.
         self.renderer.stream(&self.mundo, &self.camara);
         let stats = self.renderer.render(
@@ -408,8 +542,10 @@ impl Estado {
         let t = self.fps_t.elapsed().as_secs_f32();
         if t >= 0.5 {
             self.window.set_title(&format!(
-                "Motor: {:.0} FPS | {} triángulos en {} dibujos | {} escombros | arma: {} (1/2/3) | {} (F) | Esc suelta el ratón",
+                "Motor: {:.0} FPS | salud {:.0} | {} personajes | {} triángulos en {} dibujos | {} escombros | arma: {} (1/2/3) | {} (F) | Esc suelta el ratón",
                 self.fps_frames as f32 / t,
+                self.actores.jugador.as_ref().map_or(100.0, |j| j.salud),
+                self.actores.vivos(),
                 stats.triangles,
                 stats.draws,
                 self.escombros.activos(),
@@ -551,4 +687,36 @@ fn main() {
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("error: {e}");
     }
+}
+
+/// Malla fina y amarilla de un trazo de bala (metros).
+fn trazo(a: Vec3, b: Vec3) -> mesh::ChunkMesh {
+    let mut m = mesh::ChunkMesh::default();
+    let d = (b - a).normalize_or(Vec3::Z);
+    let lado = d.cross(Vec3::Y).normalize_or(Vec3::X) * 0.02;
+    let arriba = Vec3::Y * 0.02;
+    for o in [lado, arriba] {
+        let base = m.positions.len() as u32;
+        for p in [a - o, a + o, b + o, b - o] {
+            m.positions.push(p.to_array());
+            m.normals.push([0.0, 1.0, 0.0]);
+            m.colors.push([1.0, 0.9, 0.4]);
+        }
+        // Las dos caras, para verlo desde cualquier lado.
+        m.indices.extend_from_slice(&[
+            base,
+            base + 1,
+            base + 2,
+            base,
+            base + 2,
+            base + 3,
+            base,
+            base + 2,
+            base + 1,
+            base,
+            base + 3,
+            base + 2,
+        ]);
+    }
+    m
 }

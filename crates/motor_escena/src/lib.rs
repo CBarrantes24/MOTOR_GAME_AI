@@ -33,6 +33,75 @@ pub struct Escena {
     /// `motor.d.ts` (`motor guia` la muestra).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script: Option<String>,
+    /// Facciones y cómo se llevan entre sí. Ya existen `jugador`, `zombies`
+    /// (hostiles con todos), `civiles` y `policia`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub facciones: Vec<Faccion>,
+    /// Personajes que aparecen al empezar (zombies, pandilleros, civiles, policías).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actores: Vec<GrupoActores>,
+}
+
+/// Una facción (pandilla, clan, combo…).
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Faccion {
+    pub nombre: String,
+    /// Facciones a las que ataca al verlas (y que la atacan a ella).
+    #[serde(default)]
+    pub hostiles: Vec<String>,
+    /// Facciones aliadas (no se atacan; se ayudan).
+    #[serde(default)]
+    pub aliados: Vec<String>,
+    /// Color de la ropa (RGB de 0 a 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<[f32; 3]>,
+}
+
+/// Clase de personaje. Cada una trae salud, arma, velocidad y vista propias.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TipoActor {
+    /// Lento al deambular, rápido al perseguir; muerde (y quien muere mordido se levanta como zombie).
+    Zombie,
+    /// Armado con pistola; pelea por su facción y huye si queda muy herido.
+    Pandillero,
+    /// Desarmado; huye de los disparos y de los zombies.
+    Civil,
+    /// Armado con fusil, más resistente.
+    Policia,
+}
+
+/// Uno o varios personajes iguales alrededor de un punto.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GrupoActores {
+    pub tipo: TipoActor,
+    /// Posición en metros: `[x, z]` (aparece en lo más alto de esa columna, por
+    /// ejemplo sobre un techo) o `[x, y, z]` (busca el piso desde esa altura hacia abajo).
+    pub en: Vec<f32>,
+    /// Cuántos (se reparten dentro de `radio`).
+    #[serde(default = "uno")]
+    pub cantidad: u32,
+    /// Radio de reparto en metros.
+    #[serde(default = "tres")]
+    pub radio: f32,
+    /// Facción; por defecto la del tipo (`zombies`, `civiles`, `policia`; los pandilleros, `pandilla`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub faccion: Option<String>,
+    /// Salud inicial (por defecto la del tipo).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub salud: Option<f32>,
+    /// Ruta de patrulla en metros (`[x, z]` cada punto); la recorren en bucle.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patrulla: Vec<[f32; 2]>,
+}
+
+fn uno() -> u32 {
+    1
+}
+fn tres() -> f32 {
+    3.0
 }
 
 /// Suelo: una capa de roca base indestructible (y = 0) y tierra encima.
@@ -238,6 +307,46 @@ impl Escena {
         }
         if !(0.0..=64.0).contains(&self.suelo.tierra) {
             e.push("suelo: tierra debe estar entre 0 y 64 metros".into());
+        }
+        let mut nombres: Vec<&str> = vec!["jugador", "zombies", "civiles", "policia", "pandilla"];
+        nombres.extend(self.facciones.iter().map(|f| f.nombre.as_str()));
+        for (i, f) in self.facciones.iter().enumerate() {
+            if f.nombre.trim().is_empty() {
+                e.push(format!("facciones[{i}]: falta el nombre"));
+            }
+            for o in f.hostiles.iter().chain(&f.aliados) {
+                if !nombres.contains(&o.as_str()) {
+                    e.push(format!(
+                        "facciones[{i}] ({}): la facción \"{o}\" no existe; declárala en `facciones` o usa jugador, zombies, civiles o policia",
+                        f.nombre
+                    ));
+                }
+            }
+        }
+        let total: u32 = self.actores.iter().map(|g| g.cantidad).sum();
+        if total > 2000 {
+            e.push(format!(
+                "actores: máximo 2000 personajes en total, hay {total}"
+            ));
+        }
+        for (i, g) in self.actores.iter().enumerate() {
+            if g.en.len() != 2 && g.en.len() != 3 {
+                e.push(format!(
+                    "actores[{i}]: `en` debe ser [x, z] o [x, y, z] en metros"
+                ));
+            }
+            if !(0.0..=200.0).contains(&g.radio) {
+                e.push(format!(
+                    "actores[{i}]: radio debe estar entre 0 y 200 metros"
+                ));
+            }
+            if let Some(f) = &g.faccion
+                && !nombres.contains(&f.as_str())
+            {
+                e.push(format!(
+                    "actores[{i}]: la facción \"{f}\" no existe; declárala en `facciones`"
+                ));
+            }
         }
         for (i, el) in self.elementos.iter().enumerate() {
             match el {
@@ -552,6 +661,8 @@ pub fn ejemplo_ciudad() -> Escena {
         })],
         acciones: vec![],
         script: None,
+        facciones: Vec::new(),
+        actores: Vec::new(),
     }
 }
 
@@ -598,6 +709,8 @@ pub fn ejemplo() -> Escena {
             },
         ],
         script: None,
+        facciones: Vec::new(),
+        actores: Vec::new(),
     }
 }
 

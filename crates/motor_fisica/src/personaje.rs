@@ -66,17 +66,7 @@ impl Personaje {
                 self.alto - EPS,
                 self.medio_ancho - EPS,
             );
-        let (lo, hi) = (min.floor().as_ivec3(), max.floor().as_ivec3());
-        for y in lo.y..=hi.y {
-            for z in lo.z..=hi.z {
-                for x in lo.x..=hi.x {
-                    if world.get(glam::IVec3::new(x, y, z)).is_solid() {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
+        world.any_solid(min.floor().as_ivec3(), max.floor().as_ivec3())
     }
 
     /// ¿Está metido dentro de algo sólido? (por ejemplo, tras una explosión
