@@ -1,6 +1,6 @@
 //! Visor del motor: abre una ventana, recorre la escena y destruye en vivo.
 //!
-//! Uso: `motor-visor [escena.json] [--demo]` (sin escena carga el barrio de
+//! Uso: `motor-visor [escena.json] [--demo] [--sin-vsync]` (sin escena carga el barrio de
 //! ejemplo). Con `--demo`, al segundo de abrir ejecuta las acciones de la
 //! escena (o una carga de demolición al centro de la pantalla si no tiene):
 //! sirve para pruebas automáticas.
@@ -101,7 +101,12 @@ impl App {
         if let Some(f) = caps.formats.iter().find(|f| f.has_srgb_suffix()) {
             config.format = *f;
         }
-        config.present_mode = wgpu::PresentMode::AutoVsync;
+        // Con --sin-vsync se dibuja tan rápido como se pueda (para medir FPS).
+        config.present_mode = if std::env::args().any(|a| a == "--sin-vsync") {
+            wgpu::PresentMode::AutoNoVsync
+        } else {
+            wgpu::PresentMode::AutoVsync
+        };
         surface.configure(&device, &config);
 
         let mut renderer = Renderer::new(device, queue, config.format);
@@ -313,7 +318,7 @@ impl Estado {
         };
         let view = frame.texture.create_view(&Default::default());
         let extra: Vec<&GpuMesh> = self.mallas_escombros.values().collect();
-        self.renderer.render(
+        let stats = self.renderer.render(
             &view,
             self.config.width,
             self.config.height,
@@ -327,9 +332,10 @@ impl Estado {
         let t = self.fps_t.elapsed().as_secs_f32();
         if t >= 0.5 {
             self.window.set_title(&format!(
-                "Motor: {:.0} FPS | {} triángulos | {} escombros | arma: {} (1/2/3) | {} (F) | Esc suelta el ratón",
+                "Motor: {:.0} FPS | {} triángulos en {} dibujos | {} escombros | arma: {} (1/2/3) | {} (F) | Esc suelta el ratón",
                 self.fps_frames as f32 / t,
-                self.renderer.triangle_count(),
+                stats.triangles,
+                stats.draws,
                 self.escombros.activos(),
                 ARMAS[self.arma].0,
                 if self.caminando { "caminando" } else { "volando" }

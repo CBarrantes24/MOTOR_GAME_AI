@@ -120,6 +120,18 @@ impl World {
         }
     }
 
+    /// Pone (o quita, con `None`) un chunk entero.
+    pub fn put_chunk(&mut self, key: IVec3, chunk: Option<Chunk>) {
+        match chunk {
+            Some(c) if !c.is_empty() => {
+                self.chunks.insert(key, c);
+            }
+            _ => {
+                self.chunks.remove(&key);
+            }
+        }
+    }
+
     pub fn chunk(&self, key: IVec3) -> Option<&Chunk> {
         self.chunks.get(&key)
     }

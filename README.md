@@ -32,8 +32,17 @@ cargo build --release
 ./target/release/motor captura ejemplos/demolicion.json demo.png --con-acciones --camara 1,9,1,45,-15
 ./target/release/motor-visor ejemplos/ciudad.json       # ventana interactiva, empiezas a pie en el centro
 ./target/release/motor-visor ejemplos/demolicion.json --demo
+./target/release/motor rendimiento ejemplos/ciudad.json  # FPS sin ventana desde el punto de inicio (JSON)
+./target/release/motor-visor ejemplos/ciudad.json --sin-vsync  # sin límite de FPS, para medir
 cargo test
 ```
+
+### Rendimiento
+
+Cada cuadro solo se dibujan los chunks que caen dentro de la cámara y antes de que la niebla los tape.
+Desde 64 m se usa una copia del mundo a mitad de resolución (vóxeles de 50 cm, un dibujo por cada 2×2×2 chunks), que se actualiza sola cuando algo se destruye.
+Los vértices ocupan 20 bytes.
+En un mapa real de 1,3 km × 730 m esto bajó de 37.443 dibujos y 11,5 M de triángulos por cuadro a unos 550 dibujos y 0,25 M de triángulos.
 
 ### Mapas reales (OpenStreetMap)
 

@@ -9,7 +9,7 @@
 
 use bytemuck::{Pod, Zeroable};
 use glam::{IVec3, Mat4, Vec3};
-use motor_voxel::{VOXEL_SIZE, World, mesh::ChunkMesh};
+use motor_voxel::{CHUNK_SIZE, VOXEL_SIZE, World, lod, mesh::ChunkMesh};
 use rustc_hash::FxHashMap;
 use wgpu::util::DeviceExt;
 
@@ -91,8 +91,10 @@ impl Default for Atmosphere {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Vertex {
     pos: [f32; 3],
-    normal: [f32; 3],
-    color: [f32; 3],
+    /// Normal en snorm8 (x, y, z, 0).
+    normal: [i8; 4],
+    /// Color sRGB en unorm8 (r, g, b, 255).
+    color: [u8; 4],
 }
 
 #[repr(C)]
@@ -111,13 +113,13 @@ struct Model {
     m: [[f32; 4]; 4],
 }
 
-/// Malla subida a la GPU con su propia transformación (desplazamiento).
+/// Malla subida a la GPU. Las de escombros llevan su propia transformación;
+/// las de chunks son fijas y comparten la identidad.
 pub struct GpuMesh {
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
     index_count: u32,
-    model: wgpu::Buffer,
-    model_group: wgpu::BindGroup,
+    model: Option<(wgpu::Buffer, wgpu::BindGroup)>,
 }
 
 impl GpuMesh {
@@ -135,7 +137,14 @@ pub struct Renderer {
     globals: wgpu::Buffer,
     globals_group: wgpu::BindGroup,
     model_layout: wgpu::BindGroupLayout,
+    /// Transformación identidad compartida por todos los chunks.
+    identity_group: wgpu::BindGroup,
     chunks: FxHashMap<IVec3, GpuMesh>,
+    /// Mundo a mitad de resolución y sus mallas, para lo lejano.
+    lod_world: World,
+    lod: FxHashMap<IVec3, GpuMesh>,
+    /// Desde esta distancia (m) se dibuja la versión LOD. `f32::INFINITY` la apaga.
+    pub lod_distance: f32,
     depth: Option<(wgpu::TextureView, u32, u32)>,
 }
 
@@ -186,7 +195,7 @@ impl Renderer {
             bind_group_layouts: &[Some(&globals_layout), Some(&model_layout)],
             immediate_size: 0,
         });
-        let attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3];
+        let attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Snorm8x4, 2 => Unorm8x4];
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("voxel"),
             layout: Some(&layout),
@@ -221,6 +230,21 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
+        let identity = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("identidad"),
+            contents: bytemuck::bytes_of(&Model {
+                m: Mat4::IDENTITY.to_cols_array_2d(),
+            }),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let identity_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("identidad"),
+            layout: &model_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: identity.as_entire_binding(),
+            }],
+        });
         Self {
             device,
             queue,
@@ -229,21 +253,35 @@ impl Renderer {
             globals,
             globals_group,
             model_layout,
+            identity_group,
             chunks: FxHashMap::default(),
+            lod_world: World::new(),
+            lod: FxHashMap::default(),
+            lod_distance: 64.0,
             depth: None,
         }
     }
 
-    /// Sube una malla a la GPU con una transformación inicial (en metros).
-    pub fn create_mesh(&self, mesh: &ChunkMesh, transform: Mat4) -> Option<GpuMesh> {
+    /// Sube vértices e índices (sin transformación propia).
+    fn upload(&self, mesh: &ChunkMesh) -> Option<GpuMesh> {
         if mesh.indices.is_empty() {
             return None;
         }
         let verts: Vec<Vertex> = (0..mesh.positions.len())
-            .map(|i| Vertex {
-                pos: mesh.positions[i],
-                normal: mesh.normals[i],
-                color: mesh.colors[i],
+            .map(|i| {
+                let n = mesh.normals[i];
+                let c = mesh.colors[i];
+                let u = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+                Vertex {
+                    pos: mesh.positions[i],
+                    normal: [
+                        (n[0] * 127.0) as i8,
+                        (n[1] * 127.0) as i8,
+                        (n[2] * 127.0) as i8,
+                        0,
+                    ],
+                    color: [u(c[0]), u(c[1]), u(c[2]), 255],
+                }
             })
             .collect();
         let vertices = self
@@ -260,6 +298,17 @@ impl Renderer {
                 contents: bytemuck::cast_slice(&mesh.indices),
                 usage: wgpu::BufferUsages::INDEX,
             });
+        Some(GpuMesh {
+            vertices,
+            indices,
+            index_count: mesh.indices.len() as u32,
+            model: None,
+        })
+    }
+
+    /// Sube una malla móvil (escombros) con una transformación inicial (en metros).
+    pub fn create_mesh(&self, mesh: &ChunkMesh, transform: Mat4) -> Option<GpuMesh> {
+        let mut g = self.upload(mesh)?;
         let model = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -269,7 +318,7 @@ impl Renderer {
                 }),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             });
-        let model_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("model"),
             layout: &self.model_layout,
             entries: &[wgpu::BindGroupEntry {
@@ -277,19 +326,17 @@ impl Renderer {
                 resource: model.as_entire_binding(),
             }],
         });
-        Some(GpuMesh {
-            vertices,
-            indices,
-            index_count: mesh.indices.len() as u32,
-            model,
-            model_group,
-        })
+        g.model = Some((model, group));
+        Some(g)
     }
 
     /// Mueve o gira una malla (transformación en metros).
     pub fn set_transform(&self, mesh: &GpuMesh, transform: Mat4) {
+        let Some((model, _)) = &mesh.model else {
+            return;
+        };
         self.queue.write_buffer(
-            &mesh.model,
+            model,
             0,
             bytemuck::bytes_of(&Model {
                 m: transform.to_cols_array_2d(),
@@ -299,18 +346,11 @@ impl Renderer {
 
     /// Vuelve a mallar un chunk tras un cambio (o lo quita si quedó vacío).
     pub fn sync_chunk(&mut self, world: &World, key: IVec3) {
-        let mesh = motor_voxel::mesh::mesh_chunk(world, key);
-        match self.create_mesh(&mesh, Mat4::IDENTITY) {
-            Some(m) => {
-                self.chunks.insert(key, m);
-            }
-            None => {
-                self.chunks.remove(&key);
-            }
-        }
+        self.sync_chunks(world, &[key]);
     }
 
-    /// Malla todos los chunks del mundo, en paralelo en todos los núcleos.
+    /// Malla todos los chunks del mundo (y su versión LOD), en paralelo en
+    /// todos los núcleos.
     pub fn sync_all(&mut self, world: &World) {
         use rayon::prelude::*;
         self.chunks.clear();
@@ -320,13 +360,73 @@ impl Renderer {
             .map(|k| (k, motor_voxel::mesh::mesh_chunk(world, k)))
             .collect();
         for (k, m) in meshes {
-            if let Some(g) = self.create_mesh(&m, Mat4::IDENTITY) {
+            if let Some(g) = self.upload(&m) {
                 self.chunks.insert(k, g);
+            }
+        }
+        let mut regions: Vec<IVec3> = world.chunk_keys().into_iter().map(lod::region_of).collect();
+        regions.sort_by_key(|k| (k.y, k.z, k.x));
+        regions.dedup();
+        self.lod_world = World::new();
+        self.lod.clear();
+        self.update_lod(world, &regions, false);
+    }
+
+    /// Recalcula regiones LOD y sus mallas. Con `vecinas`, también vuelve a
+    /// mallar las regiones de al lado (sus caras del borde pueden cambiar).
+    fn update_lod(&mut self, world: &World, regions: &[IVec3], vecinas: bool) {
+        use rayon::prelude::*;
+        let datos: Vec<(IVec3, Option<motor_voxel::Chunk>)> = regions
+            .par_iter()
+            .map(|r| (*r, lod::lod_chunk(world, *r)))
+            .collect();
+        for (r, c) in datos {
+            self.lod_world.put_chunk(r, c);
+        }
+        let mut remallar: Vec<IVec3> = regions.to_vec();
+        if vecinas {
+            for r in regions {
+                for d in [
+                    IVec3::X,
+                    IVec3::NEG_X,
+                    IVec3::Y,
+                    IVec3::NEG_Y,
+                    IVec3::Z,
+                    IVec3::NEG_Z,
+                ] {
+                    remallar.push(*r + d);
+                }
+            }
+            remallar.sort_by_key(|k| (k.y, k.z, k.x));
+            remallar.dedup();
+        }
+        let lod_world = &self.lod_world;
+        let meshes: Vec<(IVec3, ChunkMesh)> = remallar
+            .par_iter()
+            .map(|k| {
+                let mut m = motor_voxel::mesh::mesh_chunk(lod_world, *k);
+                // Vóxeles LOD de 2× tamaño.
+                for p in &mut m.positions {
+                    for c in p.iter_mut() {
+                        *c *= 2.0;
+                    }
+                }
+                (*k, m)
+            })
+            .collect();
+        for (k, m) in meshes {
+            match self.upload(&m) {
+                Some(g) => {
+                    self.lod.insert(k, g);
+                }
+                None => {
+                    self.lod.remove(&k);
+                }
             }
         }
     }
 
-    /// Vuelve a mallar varios chunks en paralelo.
+    /// Vuelve a mallar varios chunks en paralelo (y sus regiones LOD).
     pub fn sync_chunks(&mut self, world: &World, keys: &[IVec3]) {
         use rayon::prelude::*;
         let meshes: Vec<(IVec3, ChunkMesh)> = keys
@@ -334,7 +434,7 @@ impl Renderer {
             .map(|k| (*k, motor_voxel::mesh::mesh_chunk(world, *k)))
             .collect();
         for (k, m) in meshes {
-            match self.create_mesh(&m, Mat4::IDENTITY) {
+            match self.upload(&m) {
                 Some(g) => {
                     self.chunks.insert(k, g);
                 }
@@ -343,6 +443,10 @@ impl Renderer {
                 }
             }
         }
+        let mut regions: Vec<IVec3> = keys.iter().map(|k| lod::region_of(*k)).collect();
+        regions.sort_by_key(|k| (k.y, k.z, k.x));
+        regions.dedup();
+        self.update_lod(world, &regions, true);
     }
 
     /// Triángulos de los chunks cargados.
@@ -388,12 +492,13 @@ impl Renderer {
         height: u32,
         camera: &Camera,
         extra: &[&GpuMesh],
-    ) {
+    ) -> FrameStats {
+        let mut stats = FrameStats::default();
         let a = self.atmosphere;
+        let view_proj = camera.view_proj(width as f32 / height.max(1) as f32);
+        let frustum = Frustum::new(view_proj, camera.position, a.fog_end);
         let globals = Globals {
-            view_proj: camera
-                .view_proj(width as f32 / height.max(1) as f32)
-                .to_cols_array_2d(),
+            view_proj: view_proj.to_cols_array_2d(),
             camera_pos: camera.position.extend(1.0).to_array(),
             sun_dir: a.sun_dir.extend(0.0).to_array(),
             sky: [a.sky[0], a.sky[1], a.sky[2], 1.0],
@@ -435,15 +540,180 @@ impl Renderer {
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.globals_group, &[]);
-            for m in self.chunks.values().chain(extra.iter().copied()) {
-                pass.set_bind_group(1, &m.model_group, &[]);
+            // Chunks: solo los que caen dentro de la cámara y antes de que la
+            // niebla los tape del todo. Todos comparten la transformación.
+            pass.set_bind_group(1, &self.identity_group, &[]);
+            let lado = CHUNK_SIZE as f32 * VOXEL_SIZE;
+            // Una región (2×2×2 chunks) lejana se dibuja con su malla LOD.
+            let lejos = |r: IVec3| {
+                let min = r.as_vec3() * lado * 2.0;
+                let cerca = camera.position.clamp(min, min + Vec3::splat(lado * 2.0));
+                cerca.distance(camera.position) > self.lod_distance
+            };
+            for (r, m) in &self.lod {
+                let min = r.as_vec3() * lado * 2.0;
+                if !lejos(*r) || !frustum.visible(min, min + Vec3::splat(lado * 2.0)) {
+                    continue;
+                }
                 pass.set_vertex_buffer(0, m.vertices.slice(..));
                 pass.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..m.index_count, 0, 0..1);
+                stats.draws += 1;
+                stats.triangles += m.index_count as u64 / 3;
+            }
+            for (k, m) in &self.chunks {
+                let min = k.as_vec3() * lado;
+                if lejos(lod::region_of(*k)) || !frustum.visible(min, min + Vec3::splat(lado)) {
+                    continue;
+                }
+                pass.set_vertex_buffer(0, m.vertices.slice(..));
+                pass.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..m.index_count, 0, 0..1);
+                stats.draws += 1;
+                stats.triangles += m.index_count as u64 / 3;
+            }
+            for m in extra {
+                match &m.model {
+                    Some((_, g)) => pass.set_bind_group(1, g, &[]),
+                    None => pass.set_bind_group(1, &self.identity_group, &[]),
+                }
+                pass.set_vertex_buffer(0, m.vertices.slice(..));
+                pass.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..m.index_count, 0, 0..1);
+                stats.draws += 1;
+                stats.triangles += m.index_count as u64 / 3;
             }
         }
         self.queue.submit([encoder.finish()]);
+        stats
     }
+}
+
+/// Planos de la vista (normales hacia dentro) y distancia máxima, para
+/// descartar chunks que no se ven.
+struct Frustum {
+    planes: [glam::Vec4; 5],
+    eye: Vec3,
+    max_dist: f32,
+}
+
+impl Frustum {
+    fn new(view_proj: Mat4, eye: Vec3, max_dist: f32) -> Self {
+        let (r0, r1, r2, r3) = (
+            view_proj.row(0),
+            view_proj.row(1),
+            view_proj.row(2),
+            view_proj.row(3),
+        );
+        // Profundidad 0..1 (DirectX): el plano cercano es la fila 2 sola; el
+        // lejano lo reemplaza la distancia de la niebla.
+        Self {
+            planes: [r3 + r0, r3 - r0, r3 + r1, r3 - r1, r2],
+            eye,
+            max_dist,
+        }
+    }
+
+    fn visible(&self, min: Vec3, max: Vec3) -> bool {
+        // Distancia de la cámara a la caja.
+        let cerca = self.eye.clamp(min, max);
+        if cerca.distance_squared(self.eye) > self.max_dist * self.max_dist {
+            return false;
+        }
+        self.planes.iter().all(|p| {
+            // Esquina de la caja más adentro según la normal del plano.
+            let v = Vec3::new(
+                if p.x >= 0.0 { max.x } else { min.x },
+                if p.y >= 0.0 { max.y } else { min.y },
+                if p.z >= 0.0 { max.z } else { min.z },
+            );
+            p.truncate().dot(v) + p.w >= 0.0
+        })
+    }
+}
+
+/// Lo que se dibujó en un cuadro.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrameStats {
+    pub draws: u32,
+    pub triangles: u64,
+}
+
+/// Resultado de [`benchmark`].
+#[derive(Clone, Debug)]
+pub struct BenchResult {
+    pub adapter: String,
+    pub chunks_cargados: usize,
+    pub triangulos_cargados: u64,
+    /// Por cámara: dibujos, triángulos dibujados, ms de CPU y ms totales por cuadro.
+    pub vistas: Vec<(FrameStats, f64, f64)>,
+}
+
+/// Dibuja `frames` cuadros sin ventana desde cada cámara y mide el tiempo
+/// (esperando a la GPU en cada cuadro, como haría un juego con vsync apagado).
+pub fn benchmark(
+    world: &World,
+    cameras: &[Camera],
+    width: u32,
+    height: u32,
+    frames: u32,
+    atmosphere: Atmosphere,
+    lod_distance: f32,
+) -> Result<BenchResult, String> {
+    let (adapter, device, queue) = headless_device()?;
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let mut renderer = Renderer::new(device.clone(), queue.clone(), format);
+    renderer.atmosphere = atmosphere;
+    renderer.lod_distance = lod_distance;
+    renderer.sync_all(world);
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("bench"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let view = target.create_view(&Default::default());
+    let esperar = || {
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .map(|_| ())
+            .map_err(|e| format!("error esperando a la GPU: {e}"))
+    };
+    let mut vistas = Vec::new();
+    for cam in cameras {
+        // Un cuadro de calentamiento.
+        renderer.render(&view, width, height, cam, &[]);
+        esperar()?;
+        let (mut cpu, mut total) = (0.0, 0.0);
+        let mut st = FrameStats::default();
+        for _ in 0..frames {
+            let t = std::time::Instant::now();
+            st = renderer.render(&view, width, height, cam, &[]);
+            cpu += t.elapsed().as_secs_f64();
+            esperar()?;
+            total += t.elapsed().as_secs_f64();
+        }
+        let n = frames.max(1) as f64;
+        vistas.push((st, cpu * 1000.0 / n, total * 1000.0 / n));
+    }
+    Ok(BenchResult {
+        adapter: adapter.get_info().name,
+        chunks_cargados: renderer.chunks.len(),
+        triangulos_cargados: renderer.triangle_count(),
+        vistas,
+    })
 }
 
 /// Crea dispositivo y cola sin ventana (GPU real o software).

@@ -41,6 +41,7 @@ fn main() -> ExitCode {
             leer(args.get(1)).and_then(|e| imprimir(&simular(&e, malla)))
         }
         Some("captura") => captura(&args),
+        Some("rendimiento") => rendimiento(&args),
         Some("mapa") if args.get(1).map(String::as_str) == Some("descargar") => {
             mapa_descargar(&args[1..])
         }
@@ -55,7 +56,77 @@ fn main() -> ExitCode {
     }
 }
 
-const AYUDA: &str = "uso: motor <esquema | ejemplo [ciudad] | validar <escena.json> | simular <escena.json> [--sin-malla] | captura <escena.json> <salida.png> [--camara x,y,z,yaw,pitch] [--ancho N] [--alto N] [--con-acciones] [--niebla M] | mapa descargar <carpeta> [--zona sur,oeste,norte,este] [--nombre N] [--sin-osm | --osm archivo.osm]>";
+const AYUDA: &str = "uso: motor <esquema | ejemplo [ciudad] | validar <escena.json> | simular <escena.json> [--sin-malla] | captura <escena.json> <salida.png> [--camara x,y,z,yaw,pitch] [--ancho N] [--alto N] [--con-acciones] [--niebla M] | rendimiento <escena.json> [--cuadros N] [--lod metros|no] [--ancho N] [--alto N] | mapa descargar <carpeta> [--zona sur,oeste,norte,este] [--nombre N] [--sin-osm | --osm archivo.osm]>";
+
+/// Mide cuánto tarda en dibujarse la escena desde el punto de inicio,
+/// mirando a los cuatro puntos cardinales.
+fn rendimiento(args: &[String]) -> Result<(), String> {
+    let escena = leer(args.get(1))?;
+    let cuadros: u32 = opcion(args, "--cuadros")
+        .unwrap_or("20")
+        .parse()
+        .map_err(|_| "--cuadros debe ser un número")?;
+    let ancho: u32 = opcion(args, "--ancho")
+        .unwrap_or("1280")
+        .parse()
+        .map_err(|_| "--ancho debe ser un número")?;
+    let alto: u32 = opcion(args, "--alto")
+        .unwrap_or("720")
+        .parse()
+        .map_err(|_| "--alto debe ser un número")?;
+    let t = Instant::now();
+    let (mundo, inicio) = escena.construir_con_inicio();
+    let construir = ms(t);
+    let s = motor_voxel::VOXEL_SIZE;
+    let ojo = match inicio {
+        Some(p) => glam::Vec3::new(p[0] * s, (p[1] + 6.4) * s, p[2] * s),
+        None => camara_por_defecto(&escena).position,
+    };
+    let camaras: Vec<motor_render::Camera> = [0.0f32, 90.0, 180.0, 270.0]
+        .iter()
+        .map(|g| motor_render::Camera::new(ojo, g.to_radians(), -5f32.to_radians()))
+        .collect();
+    let lod: f32 = match opcion(args, "--lod") {
+        Some("no") => f32::INFINITY,
+        Some(x) => x.parse().map_err(|_| "--lod espera metros o \"no\"")?,
+        None => 64.0,
+    };
+    let r = motor_render::benchmark(
+        &mundo,
+        &camaras,
+        ancho,
+        alto,
+        cuadros,
+        motor_render::Atmosphere::default(),
+        lod,
+    )?;
+    let vistas: Vec<_> = r
+        .vistas
+        .iter()
+        .zip(["norte(+z)", "este(+x)", "sur(-z)", "oeste(-x)"])
+        .map(|((st, cpu, total), dir)| {
+            serde_json::json!({
+                "mirando": dir,
+                "dibujos": st.draws,
+                "triangulos_dibujados": st.triangles,
+                "ms_cpu": (cpu * 100.0).round() / 100.0,
+                "ms_cuadro": (total * 100.0).round() / 100.0,
+                "fps": (1000.0 / total).round(),
+            })
+        })
+        .collect();
+    let media = r.vistas.iter().map(|v| v.2).sum::<f64>() / r.vistas.len() as f64;
+    imprimir(&serde_json::json!({
+        "ok": true,
+        "gpu": r.adapter,
+        "construir_ms": construir,
+        "chunks_cargados": r.chunks_cargados,
+        "triangulos_cargados": r.triangulos_cargados,
+        "camara_m": ojo.to_array(),
+        "vistas": vistas,
+        "fps_medio": (1000.0 / media).round(),
+    }))
+}
 
 fn mapa_descargar(args: &[String]) -> Result<(), String> {
     let carpeta = args

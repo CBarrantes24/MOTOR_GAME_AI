@@ -11,6 +11,7 @@
 //! Escala: un vóxel mide [`VOXEL_SIZE`] metros.
 
 mod chunk;
+pub mod lod;
 mod material;
 pub mod mesh;
 mod world;

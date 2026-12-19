@@ -25,7 +25,9 @@ struct VOut {
 };
 
 @vertex
-fn vs(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) color: vec3<f32>) -> VOut {
+fn vs(@location(0) pos: vec3<f32>, @location(1) normal4: vec4<f32>, @location(2) color4: vec4<f32>) -> VOut {
+    let normal = normal4.xyz;
+    let color = color4.rgb;
     var o: VOut;
     let world = (model.m * vec4<f32>(pos, 1.0)).xyz;
     o.clip = g.view_proj * vec4<f32>(world, 1.0);
