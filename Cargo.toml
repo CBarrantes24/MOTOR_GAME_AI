@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/motor_voxel", "crates/motor_escena", "crates/motor_cli", "crates/motor_render", "crates/motor_visor", "crates/motor_fisica", "crates/motor_mapa"]
+members = ["crates/motor_voxel", "crates/motor_escena", "crates/motor_cli", "crates/motor_render", "crates/motor_visor", "crates/motor_fisica", "crates/motor_mapa", "crates/motor_script", "crates/motor_juego", "crates/motor_mcp"]
 
 [workspace.package]
 version = "0.1.0"
@@ -18,6 +18,11 @@ motor_escena = { path = "crates/motor_escena" }
 motor_render = { path = "crates/motor_render" }
 motor_fisica = { path = "crates/motor_fisica" }
 motor_mapa = { path = "crates/motor_mapa" }
+motor_script = { path = "crates/motor_script" }
+motor_juego = { path = "crates/motor_juego" }
+deno_core = "0.414"
+deno_ast = { version = "0.54", features = ["transpiling"] }
+deno_error = "0.7.1"
 wgpu = "31"
 winit = "0.30"
 pollster = "1"

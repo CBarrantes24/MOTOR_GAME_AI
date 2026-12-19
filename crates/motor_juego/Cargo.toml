@@ -1,0 +1,15 @@
+[package]
+name = "motor_juego"
+description = "Partidas sin ventana: construir una escena, correr su guion, simular y capturar"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+motor_voxel.workspace = true
+motor_escena.workspace = true
+motor_render.workspace = true
+motor_script.workspace = true
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true

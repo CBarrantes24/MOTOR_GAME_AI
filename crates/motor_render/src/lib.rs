@@ -1036,12 +1036,20 @@ pub struct CaptureResult {
 
 impl CaptureResult {
     pub fn save_png(&self, path: &std::path::Path) -> Result<(), String> {
-        let file = std::fs::File::create(path)
-            .map_err(|e| format!("no se pudo crear {}: {e}", path.display()))?;
-        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), self.width, self.height);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        let mut w = enc.write_header().map_err(|e| e.to_string())?;
-        w.write_image_data(&self.rgba).map_err(|e| e.to_string())
+        let bytes = self.png_bytes()?;
+        std::fs::write(path, bytes).map_err(|e| format!("no se pudo crear {}: {e}", path.display()))
+    }
+
+    /// La imagen codificada como PNG.
+    pub fn png_bytes(&self) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut out, self.width, self.height);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().map_err(|e| e.to_string())?;
+            w.write_image_data(&self.rgba).map_err(|e| e.to_string())?;
+        }
+        Ok(out)
     }
 }

@@ -1,0 +1,5 @@
+{
+  "nombre": "Torre que se vuela a los 3 segundos (guion TypeScript)",
+  "suelo": { "ancho": 24, "fondo": 24 },
+  "script": "torre.ts"
+}

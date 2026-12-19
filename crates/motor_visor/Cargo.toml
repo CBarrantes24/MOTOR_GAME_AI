@@ -18,3 +18,5 @@ wgpu.workspace = true
 winit.workspace = true
 pollster.workspace = true
 motor_fisica.workspace = true
+motor_juego.workspace = true
+motor_script.workspace = true

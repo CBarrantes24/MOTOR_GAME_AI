@@ -28,6 +28,11 @@ pub struct Escena {
     /// Acciones que se aplican tras construir el mundo, en orden.
     #[serde(default)]
     pub acciones: Vec<Accion>,
+    /// Guion de juego en TypeScript (ruta relativa al archivo de escena), con
+    /// las funciones `alIniciar()` y `alActualizar(dt)`. Su API está en
+    /// `motor.d.ts` (`motor guia` la muestra).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
 }
 
 /// Suelo: una capa de roca base indestructible (y = 0) y tierra encima.
@@ -546,6 +551,7 @@ pub fn ejemplo_ciudad() -> Escena {
             densidad: 0.85,
         })],
         acciones: vec![],
+        script: None,
     }
 }
 
@@ -591,6 +597,7 @@ pub fn ejemplo() -> Escena {
                 potencia: 9,
             },
         ],
+        script: None,
     }
 }
 

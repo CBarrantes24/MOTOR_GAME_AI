@@ -3,7 +3,7 @@
 Motor de juegos en Rust pensado para que los LLMs creen juegos describiendo el mundo con datos.
 Primer objetivo: un mundo abierto 3D de vóxeles pequeños (12,5 cm) donde casi todo se puede destruir y se puede entrar a cualquier lugar.
 
-## Estado: fase 3 (mapas reales de OpenStreetMap)
+## Estado: fase 4 (guiones TypeScript y servidor MCP)
 
 | Crate | Qué hace |
 | --- | --- |
@@ -14,6 +14,9 @@ Primer objetivo: un mundo abierto 3D de vóxeles pequeños (12,5 cm) donde casi 
 | `motor_cli` | Binario `motor`: CLI headless con salida en JSON y capturas PNG |
 | `motor_render` | Renderer wgpu (Vulkan, Metal, DX12): mallas de chunk en GPU, sol, luz de cielo, niebla y capturas sin ventana |
 | `motor_visor` | Binario `motor-visor`: ventana a pie o volando, armas, escombros con física; `--demo` ejecuta las acciones de la escena solo |
+| `motor_script` | Guiones en TypeScript (V8 vía deno_core): `alIniciar` y `alActualizar`, API `motor.*` en metros, límite de tiempo por llamada |
+| `motor_juego` | Partida sin ventana (escena + estructuras + guion) que comparten la CLI, el visor y el MCP |
+| `motor_mcp` | Binario `motor-mcp`: servidor MCP para que Claude, Gemini u otra IA cree, pruebe y vea juegos |
 
 ![Ciudad del valle generada por el motor](docs/ciudad-centro.png)
 
@@ -91,6 +94,65 @@ Se usa OpenStreetMap y no Google Maps porque los términos de Google prohíben e
 
 Atribución obligatoria al publicar algo hecho con estos datos: «© colaboradores de OpenStreetMap» (licencia ODbL, https://www.openstreetmap.org/copyright). Relieve: Mapzen Terrain Tiles (AWS Open Data).
 
+## Guiones en TypeScript
+
+Una escena puede llevar `"script": "torre.ts"` (ruta relativa al JSON). El guion exporta dos funciones opcionales:
+
+```ts
+let volada = false;
+export function alIniciar() { motor.caja([-3, 0, -3], [3, 12, 3], "ladrillo"); }
+export function alActualizar(dt: number) {
+  if (!volada && motor.tiempo() > 3) { volada = true; motor.explotar([0, 1, 0], 2, 8); }
+}
+```
+
+La API completa, con tipos y comentarios, sale con `./target/release/motor guia`. Todo va en metros y la gravedad es 9,81 m/s².
+
+```sh
+./target/release/motor simular ejemplos/torre.json --segundos 6     # corre el guion 6 s sin ventana
+./target/release/motor captura ejemplos/torre.json torre.png --con-acciones --segundos 5
+./target/release/motor-visor ejemplos/torre.json                     # el guion corre cada cuadro
+```
+
+## Servidor MCP (crear juegos con Claude u otra IA)
+
+`motor-mcp` habla MCP por stdio y trabaja dentro de una carpeta de proyecto (no puede salir de ella).
+Herramientas: `guia`, `api_guion`, `esquema_escena`, `ejemplo_escena`, `listar_archivos`, `leer_archivo`,
+`escribir_archivo`, `validar`, `simular`, `captura` (devuelve la imagen), `evaluar` (ejecuta TypeScript en el mundo) y `abrir_visor`.
+
+1. Compilar (la primera vez baja V8 precompilado, unos minutos):
+
+   ```sh
+   cd ~/dev/motor && git pull && cargo build --release
+   mkdir -p ~/dev/motor/juegos
+   ```
+
+2. **Claude Desktop**: abrir `~/Library/Application Support/Claude/claude_desktop_config.json`
+   (Ajustes → Desarrollador → Editar configuración) y agregar, cambiando `TU_USUARIO`:
+
+   ```json
+   {
+     "mcpServers": {
+       "motor": {
+         "command": "/Users/TU_USUARIO/dev/motor/target/release/motor-mcp",
+         "args": ["--carpeta", "/Users/TU_USUARIO/dev/motor/juegos"]
+       }
+     }
+   }
+   ```
+
+   Reiniciar Claude Desktop; «motor» aparece en el menú de herramientas.
+
+3. **Claude Code**:
+
+   ```sh
+   claude mcp add motor -- ~/dev/motor/target/release/motor-mcp --carpeta ~/dev/motor/juegos
+   ```
+
+4. **Gemini CLI**: en `~/.gemini/settings.json`, la misma entrada bajo `"mcpServers"`.
+
+Prueba: «Usa el motor: haz un edificio de concreto de 5 pisos con columnas de ladrillo en la planta baja, y a los 4 segundos vuela dos columnas. Muéstrame una captura antes y otra después.»
+
 ## Controles del visor
 
 | Tecla | Acción |
@@ -124,5 +186,4 @@ Atribución obligatoria al publicar algo hecho con estos datos: «© colaborador
 2. Agua en el río y vidrio transparente.
 3. Carga de mundo por zonas (streaming) para mapas de kilómetros.
 4. NPCs con IA (facciones, zombies) usando el mismo controlador del personaje.
-5. Integridad estructural por carga (voladizos que se quiebran por peso, no solo por desconexión).
-6. Scripts en TypeScript y servidor MCP.
+5. Revisar detalles de la destrucción que aún no se ven naturales.

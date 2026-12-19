@@ -54,6 +54,8 @@ struct Estado {
     acumulado: f32,
     escombros: Escombros,
     estructuras: Estructuras,
+    guion: Option<motor_script::Guion>,
+    errores_guion: u32,
     mallas_escombros: HashMap<u64, GpuMesh>,
     ultimo: Instant,
     fps_t: Instant,
@@ -64,6 +66,8 @@ struct Estado {
 
 struct App {
     escena: Escena,
+    /// Carpeta de la escena (para encontrar su guion).
+    base: std::path::PathBuf,
     demo: bool,
     estado: Option<Estado>,
 }
@@ -112,7 +116,24 @@ impl App {
         surface.configure(&device, &config);
 
         let mut renderer = Renderer::new(device, queue, config.format);
-        let (mundo, inicio) = self.escena.construir_con_inicio();
+        let (mut mundo, inicio) = self.escena.construir_con_inicio();
+        // Guion TypeScript de la escena: se carga y corre `alIniciar` antes de
+        // preparar el render, por si construye cosas.
+        let mut estructuras = Estructuras::new();
+        let mut guion = motor_juego::cargar_guion(&self.escena, &self.base)?;
+        if let Some(g) = &mut guion {
+            match g.al_iniciar(&mut mundo, &mut estructuras, None) {
+                Ok(s) => {
+                    for d in &s.cambios.debris {
+                        mundo.settle_debris(d);
+                    }
+                    for l in s.registro {
+                        println!("[guion] {l}");
+                    }
+                }
+                Err(e) => eprintln!("[guion] error: {e}"),
+            }
+        }
         let t = Instant::now();
         renderer.sync_all(&mundo);
         println!(
@@ -150,7 +171,9 @@ impl App {
             saltar: false,
             acumulado: 0.0,
             escombros: Escombros::new(),
-            estructuras: Estructuras::new(),
+            estructuras,
+            guion,
+            errores_guion: 0,
             mallas_escombros: HashMap::new(),
             ultimo: Instant::now(),
             fps_t: Instant::now(),
@@ -298,6 +321,28 @@ impl Estado {
                 1.0
             };
             self.camara.position += mov.normalize_or_zero() * 12.0 * rapido * dt;
+        }
+
+        // Guion de juego: `alActualizar(dt)` con el mundo prestado.
+        if self.errores_guion < 20
+            && let Some(g) = &mut self.guion
+        {
+            let jugador = self.caminando.then(|| self.personaje.posicion * VOXEL_SIZE);
+            match g.al_actualizar(&mut self.mundo, &mut self.estructuras, jugador, dt) {
+                Ok(s) => {
+                    for l in &s.registro {
+                        println!("[guion] {l}");
+                    }
+                    self.aplicar(s.cambios, None);
+                }
+                Err(e) => {
+                    self.errores_guion += 1;
+                    eprintln!("[guion] error: {e}");
+                    if self.errores_guion == 20 {
+                        eprintln!("[guion] demasiados errores: se deja de llamar a alActualizar");
+                    }
+                }
+            }
         }
 
         // Integridad estructural: grietas que avanzan y derrumbes en cadena.
@@ -477,7 +522,12 @@ impl ApplicationHandler for App {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let demo = args.iter().any(|a| a == "--demo");
-    let escena = match args.iter().find(|a| !a.starts_with("--")).cloned() {
+    let ruta = args.iter().find(|a| !a.starts_with("--")).cloned();
+    let base = ruta
+        .as_deref()
+        .map(|r| motor_juego::base_de(std::path::Path::new(r)))
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let escena = match ruta {
         Some(ruta) => match std::fs::read_to_string(&ruta)
             .map_err(|e| e.to_string())
             .and_then(|t| Escena::from_json(&t))
@@ -494,6 +544,7 @@ fn main() {
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = App {
         escena,
+        base,
         demo,
         estado: None,
     };

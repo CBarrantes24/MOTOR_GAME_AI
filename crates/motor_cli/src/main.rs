@@ -5,7 +5,7 @@
 //!   motor esquema                 JSON Schema del formato de escena
 //!   motor ejemplo [ciudad]        Escena de ejemplo (barrio + torre, o ciudad completa)
 //!   motor validar <escena.json>   Valida y explica los errores
-//!   motor simular <escena.json> [--sin-malla]
+//!   motor simular <escena.json> [--segundos S] [--sin-malla] | guia
 //!                                 Construye el mundo, aplica las acciones y
 //!                                 devuelve un informe en JSON
 //!   motor captura <escena.json> <salida.png> [--camara x,y,z,yaw,pitch]
@@ -21,6 +21,7 @@
 //!                                 openstreetmap.org); con --osm solo baja el relieve.
 
 use motor_escena::Escena;
+use motor_juego::{camara_por_defecto, derrumbar, ms};
 use motor_voxel::estructura::Estructuras;
 use motor_voxel::{World, mesh};
 use serde::Serialize;
@@ -37,9 +38,10 @@ fn main() -> ExitCode {
         },
         Some("validar") => leer(args.get(1))
             .and_then(|e| imprimir(&serde_json::json!({ "ok": true, "nombre": e.nombre }))),
-        Some("simular") => {
-            let malla = !args.iter().any(|a| a == "--sin-malla");
-            leer(args.get(1)).and_then(|e| imprimir(&simular(&e, malla)))
+        Some("simular") => simular(&args),
+        Some("guia") => {
+            println!("{}", motor_script::API_TS);
+            Ok(())
         }
         Some("captura") => captura(&args),
         Some("rendimiento") => rendimiento(&args),
@@ -58,7 +60,7 @@ fn main() -> ExitCode {
     }
 }
 
-const AYUDA: &str = "uso: motor <esquema | ejemplo [ciudad] | validar <escena.json> | simular <escena.json> [--sin-malla] | captura <escena.json> <salida.png> [--camara x,y,z,yaw,pitch] [--ancho N] [--alto N] [--con-acciones] [--niebla M] | derrumbe <escena.json> [--segundos S] | rendimiento <escena.json> [--cuadros N] [--lod metros|no] [--ancho N] [--alto N] | mapa descargar <carpeta> [--zona sur,oeste,norte,este] [--nombre N] [--sin-osm | --osm archivo.osm]>";
+const AYUDA: &str = "uso: motor <esquema | ejemplo [ciudad] | validar <escena.json> | simular <escena.json> [--segundos S] [--sin-malla] | guia | captura <escena.json> <salida.png> [--camara x,y,z,yaw,pitch] [--ancho N] [--alto N] [--con-acciones [--segundos S]] [--niebla M] | derrumbe <escena.json> [--segundos S] | rendimiento <escena.json> [--cuadros N] [--lod metros|no] [--ancho N] [--alto N] | mapa descargar <carpeta> [--zona sur,oeste,norte,este] [--nombre N] [--sin-osm | --osm archivo.osm]>";
 
 /// Mide cuánto tarda en dibujarse la escena desde el punto de inicio,
 /// mirando a los cuatro puntos cardinales.
@@ -226,15 +228,6 @@ fn opcion<'a>(args: &'a [String], nombre: &str) -> Option<&'a str> {
 }
 
 /// Cámara por defecto: en una esquina del mapa, mirando hacia el centro.
-fn camara_por_defecto(e: &Escena) -> motor_render::Camera {
-    let centro = glam::Vec3::new(e.suelo.ancho * 0.5, 0.0, e.suelo.fondo * 0.5);
-    let pos = glam::Vec3::new(-6.0, 22.0, -6.0);
-    let d = centro - pos;
-    let yaw = d.x.atan2(d.z);
-    let pitch = -(pos.y / glam::Vec2::new(d.x, d.z).length()).atan() * 0.8;
-    motor_render::Camera::new(pos, yaw, pitch)
-}
-
 fn captura(args: &[String]) -> Result<(), String> {
     let escena = leer(args.get(1))?;
     let salida = args
@@ -271,17 +264,28 @@ fn captura(args: &[String]) -> Result<(), String> {
         None => camara_por_defecto(&escena),
     };
     let t = Instant::now();
-    let mut mundo = escena.construir();
-    if args.iter().any(|a| a == "--con-acciones") {
-        let mut est = Estructuras::new();
+    let mundo = if args.iter().any(|a| a == "--con-acciones") {
+        // Como en el juego: guion, acciones, unos segundos y que caiga todo.
+        let base = motor_juego::base_de(std::path::Path::new(args.get(1).unwrap()));
+        let mut p = motor_juego::Partida::nueva(escena.clone(), &base)?;
         for a in &escena.acciones {
-            let r = est.explotar(&mut mundo, a.to_explosion());
+            let r = p.estructuras.explotar(&mut p.mundo, a.to_explosion());
             for d in &r.debris {
-                mundo.settle_debris(d);
+                p.mundo.settle_debris(d);
             }
         }
-        derrumbar(&mut est, &mut mundo);
-    }
+        let seg: f32 = opcion(args, "--segundos")
+            .map(|s| s.parse().unwrap_or(0.0))
+            .unwrap_or(if p.guion.is_some() { 10.0 } else { 0.0 });
+        p.avanzar(seg);
+        derrumbar(&mut p.estructuras, &mut p.mundo);
+        for e in &p.errores {
+            eprintln!("guion: {e}");
+        }
+        p.mundo
+    } else {
+        escena.construir()
+    };
     let mut atm = motor_render::Atmosphere::default();
     if let Some(n) = opcion(args, "--niebla") {
         let fin: f32 = n.parse().map_err(
@@ -319,204 +323,27 @@ fn imprimir<T: Serialize>(v: &T) -> Result<(), String> {
     Ok(())
 }
 
+fn simular(args: &[String]) -> Result<(), String> {
+    let ruta = args.get(1).ok_or("falta la ruta del archivo de escena")?;
+    let ruta = std::path::Path::new(ruta);
+    let escena = motor_juego::leer_escena(ruta)?;
+    let op = motor_juego::Opciones {
+        segundos: opcion(args, "--segundos")
+            .map(|s| s.parse::<f32>().map_err(|_| "--segundos espera un número"))
+            .transpose()?,
+        con_malla: !args.iter().any(|a| a == "--sin-malla"),
+    };
+    imprimir(&motor_juego::simular(
+        &escena,
+        &motor_juego::base_de(ruta),
+        &op,
+    )?)
+}
+
 fn leer(ruta: Option<&String>) -> Result<Escena, String> {
     let ruta = ruta.ok_or("falta la ruta del archivo de escena")?;
     let txt = std::fs::read_to_string(ruta).map_err(|e| format!("no se pudo leer {ruta}: {e}"))?;
     Escena::from_json(&txt)
-}
-
-#[derive(Serialize)]
-struct Informe {
-    ok: bool,
-    nombre: String,
-    mundo_inicial: Estado,
-    acciones: Vec<ResultadoAccion>,
-    /// Lo que pasó después: grietas y derrumbes por falta de apoyo o sobrecarga.
-    derrumbe: Derrumbe,
-    mundo_final: Estado,
-    malla: Option<Malla>,
-    /// Tiempos medidos; varían entre máquinas. El resto del informe es determinista.
-    tiempos_ms: Tiempos,
-}
-
-#[derive(Serialize)]
-struct Estado {
-    voxeles_solidos: u64,
-    chunks: usize,
-}
-
-#[derive(Serialize)]
-struct ResultadoAccion {
-    indice: usize,
-    voxeles_destruidos: usize,
-    escombros: Vec<Escombro>,
-    chunks_a_remallar: usize,
-}
-
-#[derive(Serialize)]
-struct Escombro {
-    voxeles: usize,
-    /// Cuánto cayó antes de quedar apoyado (vóxeles).
-    caida_voxeles: i32,
-    masa_kg: f32,
-    centro_de_masa: [f32; 3],
-    min: [i32; 3],
-    max: [i32; 3],
-}
-
-#[derive(Serialize)]
-struct Malla {
-    triangulos: usize,
-    vertices: usize,
-}
-
-#[derive(Serialize)]
-struct Tiempos {
-    construir: f64,
-    acciones: Vec<f64>,
-    derrumbe: f64,
-    mallado: Option<f64>,
-}
-
-fn ms(t: Instant) -> f64 {
-    (t.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0
-}
-
-fn estado(w: &World) -> Estado {
-    Estado {
-        voxeles_solidos: w.solid_count(),
-        chunks: w.chunk_count(),
-    }
-}
-
-#[derive(Serialize)]
-struct Derrumbe {
-    /// Tramos (zonas de 3 m) que cedieron.
-    colapsos: usize,
-    voxeles_polvo: usize,
-    escombros: usize,
-    voxeles_en_escombros: usize,
-    /// Vóxeles de construcción que quedaron en el aire cerca de las acciones
-    /// (debería ser 0).
-    voxeles_flotando: usize,
-    /// Tiempo de juego simulado hasta que la estructura quedó quieta.
-    segundos: f32,
-}
-
-/// Avanza el modelo estructural hasta que nada más cede (máx. 60 s de juego)
-/// y asienta en el suelo lo que cae.
-fn derrumbar(est: &mut Estructuras, w: &mut World) -> Derrumbe {
-    let dt = 0.1;
-    let mut d = Derrumbe {
-        colapsos: 0,
-        voxeles_polvo: 0,
-        escombros: 0,
-        voxeles_en_escombros: 0,
-        voxeles_flotando: 0,
-        segundos: 0.0,
-    };
-    let antes = est.colapsos;
-    while est.activo() && d.segundos < 60.0 {
-        let r = est.paso(w, dt);
-        d.voxeles_polvo += r.destroyed.len();
-        d.escombros += r.debris.len();
-        let mut piezas: Vec<_> = r.debris.iter().collect();
-        piezas.sort_by_key(|e| e.min.y);
-        for e in piezas {
-            d.voxeles_en_escombros += e.voxels.len();
-            w.settle_debris(e);
-        }
-        d.segundos += dt;
-    }
-    d.segundos = (d.segundos * 10.0).round() / 10.0;
-    d.colapsos = est.colapsos - antes;
-    d
-}
-
-fn simular(e: &Escena, con_malla: bool) -> Informe {
-    let t = Instant::now();
-    let mut w = e.construir();
-    let construir = ms(t);
-    let mundo_inicial = estado(&w);
-
-    let mut acciones = Vec::new();
-    let mut t_acciones = Vec::new();
-    let mut est = Estructuras::new();
-    for (indice, a) in e.acciones.iter().enumerate() {
-        let t = Instant::now();
-        let r = est.explotar(&mut w, a.to_explosion());
-        let caidas: Vec<i32> = r.debris.iter().map(|d| w.settle_debris(d).0).collect();
-        t_acciones.push(ms(t));
-        acciones.push(ResultadoAccion {
-            indice,
-            voxeles_destruidos: r.destroyed.len(),
-            escombros: r
-                .debris
-                .iter()
-                .zip(&caidas)
-                .map(|(d, caida)| Escombro {
-                    caida_voxeles: *caida,
-                    voxeles: d.voxels.len(),
-                    masa_kg: (d.mass_kg * 10.0).round() / 10.0,
-                    centro_de_masa: (d.center_of_mass * 100.0)
-                        .round()
-                        .to_array()
-                        .map(|v| v / 100.0),
-                    min: d.min.to_array(),
-                    max: d.max.to_array(),
-                })
-                .collect(),
-            chunks_a_remallar: r.dirty_chunks.len(),
-        });
-    }
-
-    let t = Instant::now();
-    let mut derrumbe = derrumbar(&mut est, &mut w);
-    let t_derrumbe = ms(t);
-    // Revisar que nada quedó en el aire alrededor de las acciones.
-    let r = (25.0 / motor_voxel::VOXEL_SIZE) as i32;
-    for a in &e.acciones {
-        let c = a.to_explosion().center.as_ivec3();
-        derrumbe.voxeles_flotando += w.floating_count(
-            glam::IVec3::new(c.x - r, (c.y - r).max(0), c.z - r),
-            glam::IVec3::new(c.x + r, c.y + r * 2, c.z + r),
-        );
-    }
-
-    let (malla, mallado) = if con_malla {
-        let t = Instant::now();
-        let (mut tri, mut ver) = (0, 0);
-        for k in w.chunk_keys() {
-            let m = mesh::mesh_chunk(&w, k);
-            tri += m.triangle_count();
-            ver += m.positions.len();
-        }
-        (
-            Some(Malla {
-                triangulos: tri,
-                vertices: ver,
-            }),
-            Some(ms(t)),
-        )
-    } else {
-        (None, None)
-    };
-
-    Informe {
-        ok: true,
-        nombre: e.nombre.clone(),
-        mundo_inicial,
-        acciones,
-        derrumbe,
-        mundo_final: estado(&w),
-        malla,
-        tiempos_ms: Tiempos {
-            construir,
-            acciones: t_acciones,
-            derrumbe: t_derrumbe,
-            mallado,
-        },
-    }
 }
 
 /// Mide, sin ventana, lo que cuesta en CPU cada cuadro de un derrumbe en el
