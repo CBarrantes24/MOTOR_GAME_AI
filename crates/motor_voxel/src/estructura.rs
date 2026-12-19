@@ -270,7 +270,26 @@ impl Estructuras {
         for z in &zonas {
             self.asegurar_referencia(w, *z);
         }
-        let out = w.explode(e);
+        let mut out = w.explode(e);
+        // Lo que la explosión dejó suelto también cae en pedazos y no como un
+        // solo bloque gigante.
+        let grande = ((1.5 / VOXEL_SIZE) as usize).pow(2);
+        if out.debris.iter().any(|d| d.voxels.len() > grande) {
+            let mut dirty: FxHashSet<IVec3> = out.dirty_chunks.iter().copied().collect();
+            let mut piezas = Vec::new();
+            for d in std::mem::take(&mut out.debris) {
+                for (p, m) in &d.voxels {
+                    w.set(*p, *m);
+                }
+                piezas.push(d.voxels.into_iter().map(|(p, _)| p).collect());
+            }
+            for f in fragmentar(piezas) {
+                out.debris.push(w.detach(f, &mut dirty));
+            }
+            let mut d: Vec<IVec3> = dirty.into_iter().collect();
+            d.sort_by_key(|k| (k.y, k.z, k.x));
+            out.dirty_chunks = d;
+        }
         for z in zonas {
             self.eventos.push(Evento {
                 espera: 0.05,
@@ -398,14 +417,18 @@ impl Estructuras {
             return;
         }
         let n = (portantes.len() / 25).max(1);
+        let mut semillas = Vec::new();
         for _ in 0..n {
             let p = portantes[(self.azar() % portantes.len() as u64) as usize];
             let m = w.set(p, Material::Aire);
             if m.is_solid() {
                 out.destroyed.push((p, m));
                 mark_dirty(dirty, p);
+                semillas.extend(NEIGHBORS.map(|d| p + d));
             }
         }
+        // Una grieta puede cortar la última unión de algo con el suelo.
+        soltar_islas(w, semillas, out, dirty);
     }
 
     fn colapsar(
@@ -487,34 +510,13 @@ impl Estructuras {
             }
             piezas.push(pieza);
         }
-        // Un tramo que se derrumba no cae entero como un bloque rígido: se parte
-        // en fragmentos de ~1,5 m, los de abajo primero.
-        let celda = (1.5 / VOXEL_SIZE) as i32;
-        let mut fragmentos: Vec<Vec<IVec3>> = Vec::new();
-        for pieza in piezas {
-            if pieza.len() <= (celda * celda) as usize {
-                fragmentos.push(pieza);
-                continue;
-            }
-            let mut por_celda: FxHashMap<IVec3, Vec<IVec3>> = FxHashMap::default();
-            for q in pieza {
-                por_celda
-                    .entry(IVec3::new(
-                        q.x.div_euclid(celda),
-                        q.y.div_euclid(celda),
-                        q.z.div_euclid(celda),
-                    ))
-                    .or_default()
-                    .push(q);
-            }
-            let mut celdas: Vec<_> = por_celda.into_iter().collect();
-            celdas.sort_by_key(|(c, _)| (c.y, c.z, c.x));
-            fragmentos.extend(celdas.into_iter().map(|(_, v)| v));
-        }
-        fragmentos.sort_by_key(|f| f.iter().map(|q| q.y).min().unwrap_or(0));
-        let piezas = fragmentos;
         let mut semillas = Vec::new();
-        for pieza in piezas {
+        for pieza in fragmentar(piezas) {
+            for q in &pieza {
+                for n in NEIGHBORS {
+                    semillas.push(*q + n);
+                }
+            }
             out.debris.push(w.detach(pieza, dirty));
         }
         for p in &franja {
@@ -522,17 +524,9 @@ impl Estructuras {
                 semillas.push(*p + n);
             }
         }
-        semillas.sort_by_key(|q| (q.y, q.z, q.x));
-        semillas.dedup();
-        // Las que la rejilla ya da por apoyadas no hace falta buscarlas vóxel a
-        // vóxel (esa búsqueda recorre el edificio entero hasta el suelo).
-        semillas.retain(|q| {
-            w.get(*q).is_solid()
-                && rejilla
-                    .celda_de(*q)
-                    .is_none_or(|c| despues[rejilla.indice(c)] <= 0)
-        });
-        out.debris.extend(w.release_unsupported(&semillas, dirty));
+        // Todo lo que quedó sin camino hasta el suelo (aunque la rejilla lo
+        // diera por apoyado en el borde de su región) cae en pedazos.
+        soltar_islas(w, semillas, out, dirty);
 
         // 3) Lo que quedó en pie es la nueva referencia de la zona: no se vuelve
         // a juzgar contra el edificio que ya no está (ni contra sus escombros).
@@ -572,6 +566,47 @@ impl Estructuras {
                 }
             }
         }
+    }
+}
+
+/// Parte las piezas grandes en fragmentos de ~1,5 m (los de abajo primero):
+/// un tramo que se derrumba no cae entero como un bloque rígido.
+fn fragmentar(piezas: Vec<Vec<IVec3>>) -> Vec<Vec<IVec3>> {
+    let celda = (1.5 / VOXEL_SIZE) as i32;
+    let mut fragmentos: Vec<Vec<IVec3>> = Vec::new();
+    for pieza in piezas {
+        if pieza.len() <= (celda * celda) as usize {
+            fragmentos.push(pieza);
+            continue;
+        }
+        let mut por_celda: FxHashMap<IVec3, Vec<IVec3>> = FxHashMap::default();
+        for q in pieza {
+            por_celda
+                .entry(q.div_euclid(IVec3::splat(celda)))
+                .or_default()
+                .push(q);
+        }
+        let mut celdas: Vec<_> = por_celda.into_iter().collect();
+        celdas.sort_by_key(|(c, _)| (c.y, c.z, c.x));
+        fragmentos.extend(celdas.into_iter().map(|(_, v)| v));
+    }
+    fragmentos.sort_by_key(|f| f.iter().map(|q| q.y).min().unwrap_or(0));
+    fragmentos
+}
+
+/// Suelta (en fragmentos) las islas sin camino al suelo que tocan las semillas.
+fn soltar_islas(
+    w: &mut World,
+    mut semillas: Vec<IVec3>,
+    out: &mut ExplosionResult,
+    dirty: &mut FxHashSet<IVec3>,
+) {
+    semillas.sort_by_key(|q| (q.y, q.z, q.x));
+    semillas.dedup();
+    semillas.retain(|q| w.get(*q).is_solid());
+    let islas = w.unsupported_groups(&semillas);
+    for f in fragmentar(islas) {
+        out.debris.push(w.detach(f, dirty));
     }
 }
 
@@ -1016,5 +1051,133 @@ mod tests {
         );
         let cerca = IVec3::new(v(0.5), alto + 1, v(1.0));
         assert!(rej.valor(&vals, cerca) > 0, "junto al muro sí");
+    }
+
+    #[test]
+    fn nada_queda_flotando() {
+        // Casa alargada de 24 × 6 m y 2 pisos: volar la planta baja de punta a
+        // punta. Lo de arriba no puede quedar en el aire.
+        let v = |m: f32| (m / VOXEL_SIZE).round() as i32;
+        let mut w = World::new();
+        w.fill_box(
+            IVec3::new(-v(10.0), 0, -v(10.0)),
+            IVec3::new(v(40.0), 0, v(20.0)),
+            Material::RocaBase,
+        );
+        let (o, largo, ancho, g, piso) = (
+            IVec3::new(v(4.0), 1, v(4.0)),
+            v(24.0),
+            v(6.0),
+            v(0.25),
+            v(3.0),
+        );
+        for p in 0..2 {
+            let y0 = o.y + p * piso;
+            w.fill_box(
+                IVec3::new(o.x, y0, o.z),
+                IVec3::new(o.x + largo - 1, y0 + g - 1, o.z + ancho - 1),
+                Material::Concreto,
+            );
+            let (ya, yb) = (y0 + g, y0 + piso - 1);
+            for (a, b) in [
+                (
+                    IVec3::new(o.x, ya, o.z),
+                    IVec3::new(o.x + largo - 1, yb, o.z + g - 1),
+                ),
+                (
+                    IVec3::new(o.x, ya, o.z + ancho - g),
+                    IVec3::new(o.x + largo - 1, yb, o.z + ancho - 1),
+                ),
+                (
+                    IVec3::new(o.x, ya, o.z),
+                    IVec3::new(o.x + g - 1, yb, o.z + ancho - 1),
+                ),
+                (
+                    IVec3::new(o.x + largo - g, ya, o.z),
+                    IVec3::new(o.x + largo - 1, yb, o.z + ancho - 1),
+                ),
+            ] {
+                w.fill_box(a, b, Material::Ladrillo);
+            }
+        }
+        w.fill_box(
+            IVec3::new(o.x, o.y + 2 * piso, o.z),
+            IVec3::new(o.x + largo - 1, o.y + 2 * piso + g - 1, o.z + ancho - 1),
+            Material::Concreto,
+        );
+        let mut e = Estructuras::new();
+        let mut x = 0.0;
+        while x <= 24.0 {
+            for zz in [0.0, 6.0] {
+                e.explotar(
+                    &mut w,
+                    Explosion {
+                        center: Vec3::new(
+                            (o.x + v(x)) as f32,
+                            (o.y + v(1.5)) as f32,
+                            (o.z + v(zz)) as f32,
+                        ),
+                        radius: 1.6 / VOXEL_SIZE,
+                        power: 6,
+                    },
+                );
+            }
+            x += 2.0;
+        }
+        simular(&mut e, &mut w, 15.0);
+        // Ningún vóxel de construcción sin camino hasta la roca.
+        let mut todos = Vec::new();
+        for y in o.y..o.y + 2 * piso + g {
+            for z in o.z - 2..o.z + ancho + 2 {
+                for x in o.x - 2..o.x + largo + 2 {
+                    let p = IVec3::new(x, y, z);
+                    if w.get(p).is_solid() && !w.get(p).is_ground() {
+                        todos.push(p);
+                    }
+                }
+            }
+        }
+        let flotando: usize = w.unsupported_groups(&todos).iter().map(Vec::len).sum();
+        assert_eq!(flotando, 0, "{flotando} vóxeles quedaron flotando");
+    }
+
+    #[test]
+    fn una_grieta_que_corta_la_columna_suelta_la_losa() {
+        let v = |m: f32| (m / VOXEL_SIZE).round() as i32;
+        let mut w = World::new();
+        w.fill_box(
+            IVec3::new(-v(4.0), 0, -v(4.0)),
+            IVec3::new(v(8.0), 0, v(8.0)),
+            Material::RocaBase,
+        );
+        // Columna de 25 cm y 2 m con una losa de 2 × 2 m encima.
+        let c = IVec3::new(v(1.0), 1, v(1.0));
+        w.fill_box(
+            c,
+            c + IVec3::new(v(0.25) - 1, v(2.0), v(0.25) - 1),
+            Material::Ladrillo,
+        );
+        let arriba = c.y + v(2.0) + 1;
+        w.fill_box(
+            IVec3::new(0, arriba, 0),
+            IVec3::new(v(2.0), arriba + v(0.25), v(2.0)),
+            Material::Concreto,
+        );
+        let mut e = Estructuras::new();
+        let mut out = ExplosionResult::default();
+        let mut dirty = FxHashSet::default();
+        for _ in 0..400 {
+            e.agrietar(&mut w, zona_de(c), c.y, &mut out, &mut dirty);
+        }
+        let caja = (
+            IVec3::new(-2, 0, -2),
+            IVec3::new(v(3.0), arriba + v(1.0), v(3.0)),
+        );
+        assert_eq!(
+            w.floating_count(caja.0, caja.1),
+            0,
+            "la losa quedó flotando"
+        );
+        assert!(!out.debris.is_empty(), "la losa cae");
     }
 }

@@ -2,7 +2,6 @@ use crate::{CHUNK_SIZE, Chunk, Material, VOXEL_SIZE};
 use glam::{IVec3, Vec3};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
-use std::collections::VecDeque;
 
 /// Vecinos por cara (6-conectividad).
 pub(crate) const NEIGHBORS: [IVec3; 6] = [
@@ -378,20 +377,59 @@ impl World {
         seeds: &[IVec3],
         dirty: &mut FxHashSet<IVec3>,
     ) -> Vec<Debris> {
+        self.unsupported_groups(seeds)
+            .into_iter()
+            .map(|g| self.detach(g, dirty))
+            .collect()
+    }
+
+    /// Cuántos vóxeles de construcción de la caja `[min, max]` quedaron sin
+    /// camino hasta la roca (flotando). Para pruebas e informes.
+    pub fn floating_count(&self, min: IVec3, max: IVec3) -> usize {
+        let mut semillas = Vec::new();
+        for y in min.y..=max.y {
+            for z in min.z..=max.z {
+                for x in min.x..=max.x {
+                    let p = IVec3::new(x, y, z);
+                    let m = self.get(p);
+                    if m.is_solid() && !m.is_ground() {
+                        semillas.push(p);
+                    }
+                }
+            }
+        }
+        self.unsupported_groups(&semillas)
+            .iter()
+            .map(Vec::len)
+            .sum()
+    }
+
+    /// Grupos de vóxeles conectados a alguna semilla que no llegan a la roca
+    /// base (islas que quedaron en el aire). No toca el mundo.
+    ///
+    /// La búsqueda va primero hacia abajo (cola por altura): si la pieza está
+    /// apoyada, encuentra el suelo bajando por un muro sin recorrer el
+    /// edificio entero; si está suelta, la recorre completa (hace falta).
+    pub(crate) fn unsupported_groups(&self, seeds: &[IVec3]) -> Vec<Vec<IVec3>> {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
         let mut supported: FxHashSet<IVec3> = FxHashSet::default();
-        let mut debris = Vec::new();
+        let mut taken: FxHashSet<IVec3> = FxHashSet::default();
+        let mut groups = Vec::new();
 
         for &seed in seeds {
-            if supported.contains(&seed) || !self.get(seed).is_solid() {
+            if supported.contains(&seed) || taken.contains(&seed) || !self.get(seed).is_solid() {
                 continue;
             }
             let mut visited: FxHashSet<IVec3> = FxHashSet::default();
             let mut order: Vec<IVec3> = Vec::new();
-            let mut queue = VecDeque::from([seed]);
+            let mut heap = BinaryHeap::new();
+            heap.push(Reverse((seed.y, seed.z, seed.x)));
             visited.insert(seed);
             let mut anchored = false;
 
-            while let Some(p) = queue.pop_front() {
+            while let Some(Reverse((y, z, x))) = heap.pop() {
+                let p = IVec3::new(x, y, z);
                 order.push(p);
                 if self.get(p).is_anchor()
                     || supported.contains(&p)
@@ -403,7 +441,7 @@ impl World {
                 for n in NEIGHBORS {
                     let q = p + n;
                     if self.get(q).is_solid() && visited.insert(q) {
-                        queue.push_back(q);
+                        heap.push(Reverse((q.y, q.z, q.x)));
                     }
                 }
             }
@@ -412,10 +450,10 @@ impl World {
                 supported.extend(visited);
                 continue;
             }
-
-            debris.push(self.detach(order, dirty));
+            taken.extend(order.iter().copied());
+            groups.push(order);
         }
-        debris
+        groups
     }
 }
 

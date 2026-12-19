@@ -396,6 +396,9 @@ struct Derrumbe {
     voxeles_polvo: usize,
     escombros: usize,
     voxeles_en_escombros: usize,
+    /// Vóxeles de construcción que quedaron en el aire cerca de las acciones
+    /// (debería ser 0).
+    voxeles_flotando: usize,
     /// Tiempo de juego simulado hasta que la estructura quedó quieta.
     segundos: f32,
 }
@@ -409,6 +412,7 @@ fn derrumbar(est: &mut Estructuras, w: &mut World) -> Derrumbe {
         voxeles_polvo: 0,
         escombros: 0,
         voxeles_en_escombros: 0,
+        voxeles_flotando: 0,
         segundos: 0.0,
     };
     let antes = est.colapsos;
@@ -465,8 +469,17 @@ fn simular(e: &Escena, con_malla: bool) -> Informe {
     }
 
     let t = Instant::now();
-    let derrumbe = derrumbar(&mut est, &mut w);
+    let mut derrumbe = derrumbar(&mut est, &mut w);
     let t_derrumbe = ms(t);
+    // Revisar que nada quedó en el aire alrededor de las acciones.
+    let r = (25.0 / motor_voxel::VOXEL_SIZE) as i32;
+    for a in &e.acciones {
+        let c = a.to_explosion().center.as_ivec3();
+        derrumbe.voxeles_flotando += w.floating_count(
+            glam::IVec3::new(c.x - r, (c.y - r).max(0), c.z - r),
+            glam::IVec3::new(c.x + r, c.y + r * 2, c.z + r),
+        );
+    }
 
     let (malla, mallado) = if con_malla {
         let t = Instant::now();
@@ -547,6 +560,7 @@ fn perfil_derrumbe(args: &[String]) -> Result<(), String> {
         fisica_escombros: Parte,
         asentar: Parte,
         escombros_vivos_max: usize,
+        lod_desfasado: usize,
     }
     let mut p = Perfil::default();
 
@@ -635,6 +649,7 @@ fn perfil_derrumbe(args: &[String]) -> Result<(), String> {
         r(v);
     }
     p.peor_cuadro_ms = (p.peor_cuadro_ms * 10.0).round() / 10.0;
+    p.lod_desfasado = renderer.lod_desfase(&mundo);
     println!(
         "{}",
         serde_json::to_string_pretty(&p).map_err(|e| e.to_string())?

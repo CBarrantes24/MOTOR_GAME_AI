@@ -412,6 +412,42 @@ impl Renderer {
         }
     }
 
+    /// Diagnóstico: cuántos vóxeles de los niveles de detalle no coinciden con
+    /// los que saldrían de `world` ahora (debería ser 0 tras `sync_chunks`).
+    pub fn lod_desfase(&self, world: &World) -> usize {
+        let mut malos = 0;
+        let mut src_fresco = None::<World>;
+        for n in 1..NIVELES {
+            let src = if n == 1 {
+                world
+            } else {
+                src_fresco.as_ref().unwrap()
+            };
+            let mut regiones: Vec<IVec3> =
+                src.chunk_keys().into_iter().map(lod::region_of).collect();
+            let mut otras: Vec<IVec3> = self.levels[n].world.chunk_keys();
+            regiones.append(&mut otras);
+            regiones.sort_by_key(|k| (k.y, k.z, k.x));
+            regiones.dedup();
+            let fresco = build_regions(src, &regiones);
+            for k in &regiones {
+                let base = *k * CHUNK_SIZE;
+                for y in 0..CHUNK_SIZE {
+                    for z in 0..CHUNK_SIZE {
+                        for x in 0..CHUNK_SIZE {
+                            let p = base + IVec3::new(x, y, z);
+                            if fresco.get(p).is_solid() != self.levels[n].world.get(p).is_solid() {
+                                malos += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            src_fresco = Some(fresco);
+        }
+        malos
+    }
+
     /// Vuelve a mallar chunks que cambiaron (y actualiza sus niveles de detalle).
     pub fn sync_chunks(&mut self, world: &World, keys: &[IVec3]) {
         let mut cambiados: Vec<IVec3> = keys.to_vec();
