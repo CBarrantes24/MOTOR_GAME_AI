@@ -1,0 +1,15 @@
+[package]
+name = "motor_render"
+description = "Renderer wgpu del mundo de vóxeles: mallas de chunk, cámara, sombreado y capturas headless."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+motor_voxel.workspace = true
+glam.workspace = true
+rustc-hash.workspace = true
+wgpu.workspace = true
+pollster.workspace = true
+bytemuck.workspace = true
+png.workspace = true

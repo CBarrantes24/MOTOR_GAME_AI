@@ -1,0 +1,19 @@
+[package]
+name = "motor_visor"
+description = "Visor con ventana: recorre la escena con cámara libre y destruye con el ratón."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "motor-visor"
+path = "src/main.rs"
+
+[dependencies]
+motor_voxel.workspace = true
+motor_escena.workspace = true
+motor_render.workspace = true
+glam.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+pollster.workspace = true

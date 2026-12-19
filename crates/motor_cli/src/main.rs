@@ -8,6 +8,10 @@
 //!   motor simular <escena.json> [--sin-malla]
 //!                                 Construye el mundo, aplica las acciones y
 //!                                 devuelve un informe en JSON
+//!   motor captura <escena.json> <salida.png> [--camara x,y,z,yaw,pitch]
+//!                 [--ancho 1280] [--alto 720] [--con-acciones]
+//!                                 Dibuja la escena sin ventana y guarda un PNG
+//!                                 (posición en metros, ángulos en grados)
 
 use motor_escena::Escena;
 use motor_voxel::{World, mesh};
@@ -26,6 +30,7 @@ fn main() -> ExitCode {
             let malla = !args.iter().any(|a| a == "--sin-malla");
             leer(args.get(1)).and_then(|e| imprimir(&simular(&e, malla)))
         }
+        Some("captura") => captura(&args),
         _ => Err(AYUDA.to_string()),
     };
     match res {
@@ -37,8 +42,92 @@ fn main() -> ExitCode {
     }
 }
 
-const AYUDA: &str =
-    "uso: motor <esquema | ejemplo | validar <escena.json> | simular <escena.json> [--sin-malla]>";
+const AYUDA: &str = "uso: motor <esquema | ejemplo | validar <escena.json> | simular <escena.json> [--sin-malla] | captura <escena.json> <salida.png> [--camara x,y,z,yaw,pitch] [--ancho N] [--alto N] [--con-acciones]>";
+
+fn opcion<'a>(args: &'a [String], nombre: &str) -> Option<&'a str> {
+    args.iter()
+        .position(|a| a == nombre)
+        .and_then(|i| args.get(i + 1))
+        .map(String::as_str)
+}
+
+/// Cámara por defecto: en una esquina del mapa, mirando hacia el centro.
+fn camara_por_defecto(e: &Escena) -> motor_render::Camera {
+    let s = motor_voxel::VOXEL_SIZE;
+    let centro = glam::Vec3::new(
+        e.suelo.ancho as f32 * s * 0.5,
+        0.0,
+        e.suelo.fondo as f32 * s * 0.5,
+    );
+    let pos = glam::Vec3::new(-6.0, 22.0, -6.0);
+    let d = centro - pos;
+    let yaw = d.x.atan2(d.z);
+    let pitch = -(pos.y / glam::Vec2::new(d.x, d.z).length()).atan() * 0.8;
+    motor_render::Camera::new(pos, yaw, pitch)
+}
+
+fn captura(args: &[String]) -> Result<(), String> {
+    let escena = leer(args.get(1))?;
+    let salida = args
+        .get(2)
+        .filter(|a| !a.starts_with("--"))
+        .ok_or("falta la ruta del PNG de salida")?;
+    let ancho: u32 = opcion(args, "--ancho")
+        .unwrap_or("1280")
+        .parse()
+        .map_err(|_| "--ancho debe ser un número")?;
+    let alto: u32 = opcion(args, "--alto")
+        .unwrap_or("720")
+        .parse()
+        .map_err(|_| "--alto debe ser un número")?;
+    if !(16..=8192).contains(&ancho) || !(16..=8192).contains(&alto) {
+        return Err("--ancho y --alto deben estar entre 16 y 8192".into());
+    }
+    let camara = match opcion(args, "--camara") {
+        Some(txt) => {
+            let v: Vec<f32> = txt
+                .split(',')
+                .map(|x| x.trim().parse::<f32>())
+                .collect::<Result<_, _>>()
+                .map_err(|_| "--camara espera x,y,z,yaw,pitch (metros y grados), por ejemplo 10,20,-5,45,-20")?;
+            if v.len() != 5 {
+                return Err("--camara espera 5 números: x,y,z,yaw,pitch".into());
+            }
+            motor_render::Camera::new(
+                glam::Vec3::new(v[0], v[1], v[2]),
+                v[3].to_radians(),
+                v[4].to_radians(),
+            )
+        }
+        None => camara_por_defecto(&escena),
+    };
+    let t = Instant::now();
+    let mut mundo = escena.construir();
+    if args.iter().any(|a| a == "--con-acciones") {
+        for a in &escena.acciones {
+            let r = mundo.explode(a.to_explosion());
+            for d in &r.debris {
+                mundo.settle_debris(d);
+            }
+        }
+    }
+    let cap = motor_render::capture(&mundo, &camara, ancho, alto)?;
+    cap.save_png(std::path::Path::new(salida))?;
+    imprimir(&serde_json::json!({
+        "ok": true,
+        "archivo": salida,
+        "ancho": ancho,
+        "alto": alto,
+        "camara": {
+            "posicion": camara.position.to_array(),
+            "yaw_grados": (camara.yaw.to_degrees() * 10.0).round() / 10.0,
+            "pitch_grados": (camara.pitch.to_degrees() * 10.0).round() / 10.0,
+        },
+        "triangulos": cap.triangles,
+        "gpu": cap.adapter,
+        "tiempo_ms": ms(t),
+    }))
+}
 
 fn imprimir<T: Serialize>(v: &T) -> Result<(), String> {
     println!(
@@ -83,6 +172,8 @@ struct ResultadoAccion {
 #[derive(Serialize)]
 struct Escombro {
     voxeles: usize,
+    /// Cuánto cayó antes de quedar apoyado (vóxeles).
+    caida_voxeles: i32,
     masa_kg: f32,
     centro_de_masa: [f32; 3],
     min: [i32; 3],
@@ -124,6 +215,7 @@ fn simular(e: &Escena, con_malla: bool) -> Informe {
     for (indice, a) in e.acciones.iter().enumerate() {
         let t = Instant::now();
         let r = w.explode(a.to_explosion());
+        let caidas: Vec<i32> = r.debris.iter().map(|d| w.settle_debris(d).0).collect();
         t_acciones.push(ms(t));
         acciones.push(ResultadoAccion {
             indice,
@@ -131,7 +223,9 @@ fn simular(e: &Escena, con_malla: bool) -> Informe {
             escombros: r
                 .debris
                 .iter()
-                .map(|d| Escombro {
+                .zip(&caidas)
+                .map(|(d, caida)| Escombro {
+                    caida_voxeles: *caida,
                     voxeles: d.voxels.len(),
                     masa_kg: (d.mass_kg * 10.0).round() / 10.0,
                     centro_de_masa: (d.center_of_mass * 100.0)

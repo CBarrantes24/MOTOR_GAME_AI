@@ -83,6 +83,36 @@ pub fn mesh_chunk(world: &World, key: IVec3) -> ChunkMesh {
     mesh
 }
 
+/// Malla de una lista suelta de vóxeles (escombros), en metros, relativa a
+/// `origin` (en vóxeles) para poder moverla con una transformación.
+pub fn mesh_voxels(voxels: &[(IVec3, Material)], origin: IVec3) -> ChunkMesh {
+    let set: rustc_hash::FxHashSet<IVec3> = voxels.iter().map(|(p, _)| *p).collect();
+    let mut mesh = ChunkMesh::default();
+    for &(p, m) in voxels {
+        for (normal, corners) in FACES {
+            if set.contains(&(p + normal)) {
+                continue;
+            }
+            let start = mesh.positions.len() as u32;
+            for c in corners {
+                let v = (p - origin + IVec3::from_array(c)).as_vec3() * VOXEL_SIZE;
+                mesh.positions.push(v.to_array());
+                mesh.normals.push(normal.as_vec3().to_array());
+                mesh.colors.push(m.color());
+            }
+            mesh.indices.extend_from_slice(&[
+                start,
+                start + 1,
+                start + 2,
+                start,
+                start + 2,
+                start + 3,
+            ]);
+        }
+    }
+    mesh
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

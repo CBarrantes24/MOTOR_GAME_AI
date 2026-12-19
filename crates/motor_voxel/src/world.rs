@@ -125,6 +125,49 @@ impl World {
         self.chunks.values().map(|c| c.solid_count() as u64).sum()
     }
 
+    /// Lanza un rayo (en coordenadas de vóxel) y devuelve el primer vóxel
+    /// sólido que toca y la normal de la cara por la que entró. Algoritmo DDA
+    /// de Amanatides-Woo: avanza vóxel a vóxel, sin saltarse ninguno.
+    pub fn raycast(&self, origin: Vec3, dir: Vec3, max_dist: f32) -> Option<(IVec3, IVec3)> {
+        let dir = dir.normalize_or_zero();
+        if dir == Vec3::ZERO {
+            return None;
+        }
+        let mut p = origin.floor().as_ivec3();
+        let step = dir.signum().as_ivec3();
+        let inv = Vec3::new(1.0 / dir.x.abs(), 1.0 / dir.y.abs(), 1.0 / dir.z.abs());
+        let frac = origin - origin.floor();
+        let mut t_max = Vec3::new(
+            if dir.x > 0.0 { 1.0 - frac.x } else { frac.x } * inv.x,
+            if dir.y > 0.0 { 1.0 - frac.y } else { frac.y } * inv.y,
+            if dir.z > 0.0 { 1.0 - frac.z } else { frac.z } * inv.z,
+        );
+        let mut normal = IVec3::ZERO;
+        let mut t = 0.0;
+        while t <= max_dist {
+            if self.get(p).is_solid() {
+                return Some((p, normal));
+            }
+            if t_max.x < t_max.y && t_max.x < t_max.z {
+                p.x += step.x;
+                t = t_max.x;
+                t_max.x += inv.x;
+                normal = IVec3::new(-step.x, 0, 0);
+            } else if t_max.y < t_max.z {
+                p.y += step.y;
+                t = t_max.y;
+                t_max.y += inv.y;
+                normal = IVec3::new(0, -step.y, 0);
+            } else {
+                p.z += step.z;
+                t = t_max.z;
+                t_max.z += inv.z;
+                normal = IVec3::new(0, 0, -step.z);
+            }
+        }
+        None
+    }
+
     /// Aplica una explosión: pulveriza lo que su potencia puede romper dentro
     /// de la esfera y luego suelta como escombros las piezas sin apoyo.
     pub fn explode(&mut self, e: Explosion) -> ExplosionResult {
@@ -171,6 +214,39 @@ impl World {
         dirty.sort_by_key(|k| (k.y, k.z, k.x));
         out.dirty_chunks = dirty;
         out
+    }
+
+    /// Cuántos vóxeles puede caer un escombro en línea recta antes de tocar
+    /// algo sólido (máximo `max`).
+    pub fn drop_distance(&self, debris: &Debris, max: i32) -> i32 {
+        let mut fall = max;
+        for (p, _) in &debris.voxels {
+            let mut d = 0;
+            while d < fall && !self.get(*p - IVec3::new(0, d + 1, 0)).is_solid() {
+                d += 1;
+            }
+            fall = fall.min(d);
+            if fall == 0 {
+                break;
+            }
+        }
+        fall
+    }
+
+    /// Deja caer el escombro hasta que toque el suelo u otra estructura y lo
+    /// vuelve a poner en el mundo como cascote estático. Devuelve la caída en
+    /// vóxeles y los chunks a remallar.
+    pub fn settle_debris(&mut self, debris: &Debris) -> (i32, Vec<IVec3>) {
+        let fall = self.drop_distance(debris, 4096);
+        let mut dirty = FxHashSet::default();
+        for (p, m) in &debris.voxels {
+            let q = *p - IVec3::new(0, fall, 0);
+            self.set(q, *m);
+            mark_dirty(&mut dirty, q);
+        }
+        let mut dirty: Vec<IVec3> = dirty.into_iter().collect();
+        dirty.sort_by_key(|k| (k.y, k.z, k.x));
+        (fall, dirty)
     }
 
     /// Recorre desde cada semilla; si el componente no llega a un ancla, se
@@ -334,6 +410,27 @@ mod tests {
     }
 
     #[test]
+    fn debris_falls_and_lands() {
+        let mut w = World::new();
+        ground(&mut w);
+        w.fill_box(
+            IVec3::new(5, 1, 5),
+            IVec3::new(5, 10, 5),
+            Material::Concreto,
+        );
+        let r = w.explode(Explosion {
+            center: Vec3::new(5.5, 2.5, 5.5),
+            radius: 0.9,
+            power: 6,
+        });
+        assert_eq!(r.debris.len(), 1);
+        let (fall, _) = w.settle_debris(&r.debris[0]);
+        assert_eq!(fall, 1, "cae hasta apoyarse en el muñón de la columna");
+        assert_eq!(w.get(IVec3::new(5, 2, 5)), Material::Concreto);
+        assert_eq!(w.get(IVec3::new(5, 10, 5)), Material::Aire);
+    }
+
+    #[test]
     fn supported_structure_does_not_fall() {
         let mut w = World::new();
         ground(&mut w);
@@ -374,6 +471,19 @@ mod tests {
         assert_eq!(ra.destroyed, rb.destroyed);
         assert_eq!(ra.debris.len(), rb.debris.len());
         assert_eq!(ra.dirty_chunks, rb.dirty_chunks);
+    }
+
+    #[test]
+    fn raycast_hits_first_solid() {
+        let mut w = World::new();
+        w.set(IVec3::new(10, 2, 3), Material::Ladrillo);
+        w.set(IVec3::new(15, 2, 3), Material::Metal);
+        let hit = w.raycast(Vec3::new(0.5, 2.5, 3.5), Vec3::X, 100.0);
+        assert_eq!(hit, Some((IVec3::new(10, 2, 3), IVec3::NEG_X)));
+        assert_eq!(
+            w.raycast(Vec3::new(0.5, 2.5, 3.5), Vec3::NEG_X, 100.0),
+            None
+        );
     }
 
     #[test]
