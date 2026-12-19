@@ -171,17 +171,9 @@ impl Partida {
 
 /// Mallas de los personajes (metros), una por actor, para capturas.
 pub fn mallas_actores(a: &Actores) -> Vec<(mesh::ChunkMesh, glam::Mat4)> {
-    let mut cache: std::collections::HashMap<(motor_escena::TipoActor, u16), mesh::ChunkMesh> =
-        Default::default();
     a.lista()
         .iter()
-        .map(|x| {
-            let m = cache
-                .entry((x.tipo, x.faccion))
-                .or_insert_with(|| motor_actores::malla(x.tipo, a.facciones.color(x.faccion)))
-                .clone();
-            (m, x.transformacion())
-        })
+        .map(|x| (x.malla(a.facciones.color(x.faccion)), x.transformacion()))
         .collect()
 }
 

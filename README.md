@@ -156,6 +156,12 @@ Se reparten por calles y terreno al aire libre (no en techos) a `--radio` metros
 
 ![Guerra de combos](docs/guerra.png)
 
+### Animación
+
+Cada personaje tiene un esqueleto de 11 huesos (cadera, torso, cabeza, brazos, antebrazos, muslos y piernas) y animaciones procedurales que se mezclan suave: quieto (respira), caminar y correr (la fase avanza con la distancia recorrida, así los pies no patinan; al correr se inclina), zombie (encorvado, cojea, brazos al frente), apuntar con pistola o fusil (capa de brazos que funciona mientras camina), retroceso del disparo, golpe o mordida, reacción al recibir daño, desplome al morir y levantarse como zombie. `cargo run --release --example poses -- poses.png` dibuja una galería para revisarlas.
+
+![Poses](docs/poses.png)
+
 ## Servidor MCP (crear juegos con Claude u otra IA)
 
 `motor-mcp` habla MCP por stdio y trabaja dentro de una carpeta de proyecto (no puede salir de ella).

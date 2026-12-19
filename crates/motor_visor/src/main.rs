@@ -438,21 +438,30 @@ impl Estado {
         let _ = eventos;
     }
 
-    /// Crea, mueve o quita las mallas de los personajes.
+    /// Crea, anima, mueve o quita las mallas de los personajes. Los que están
+    /// cerca de la cámara cambian de pose cada cuadro.
     fn sincronizar_actores(&mut self) {
         let mut vistos = HashSet::new();
+        let cam = self.camara.position;
         for a in self.actores.lista() {
             vistos.insert(a.id);
+            let ropa = self.actores.facciones.color(a.faccion);
             let rehacer = match self.mallas_actores.get(&a.id) {
                 Some((_, t, f)) => *t != a.tipo || *f != a.faccion,
                 None => true,
             };
             if rehacer {
-                let m = motor_actores::malla(a.tipo, self.actores.facciones.color(a.faccion));
-                if let Some(g) = self.renderer.create_mesh(&m, a.transformacion()) {
+                if let Some(g) = self
+                    .renderer
+                    .create_mesh(&a.malla(ropa), a.transformacion())
+                {
                     self.mallas_actores.insert(a.id, (g, a.tipo, a.faccion));
                 }
             } else if let Some((g, _, _)) = self.mallas_actores.get(&a.id) {
+                let pos = a.cuerpo.posicion * VOXEL_SIZE;
+                if pos.distance_squared(cam) < 120.0 * 120.0 {
+                    self.renderer.update_vertices(g, &a.malla(ropa));
+                }
                 self.renderer.set_transform(g, a.transformacion());
             }
         }

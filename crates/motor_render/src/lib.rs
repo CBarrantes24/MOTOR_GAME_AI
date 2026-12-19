@@ -299,12 +299,19 @@ impl Renderer {
         }
     }
 
-    /// Sube vértices e índices (sin transformación propia).
-    fn upload(&self, mesh: &ChunkMesh) -> Option<GpuMesh> {
-        if mesh.indices.is_empty() {
-            return None;
+    /// Reescribe los vértices de una malla ya subida (misma cantidad de
+    /// vértices e índices): para personajes animados, que cambian de pose cada cuadro.
+    pub fn update_vertices(&self, gpu: &GpuMesh, mesh: &ChunkMesh) {
+        let verts = Self::vertices(mesh);
+        if (verts.len() * std::mem::size_of::<Vertex>()) as u64 != gpu.vertices.size() {
+            return;
         }
-        let verts: Vec<Vertex> = (0..mesh.positions.len())
+        self.queue
+            .write_buffer(&gpu.vertices, 0, bytemuck::cast_slice(&verts));
+    }
+
+    fn vertices(mesh: &ChunkMesh) -> Vec<Vertex> {
+        (0..mesh.positions.len())
             .map(|i| {
                 let n = mesh.normals[i];
                 let c = mesh.colors[i];
@@ -320,13 +327,21 @@ impl Renderer {
                     color: [u(c[0]), u(c[1]), u(c[2]), 255],
                 }
             })
-            .collect();
+            .collect()
+    }
+
+    /// Sube vértices e índices (sin transformación propia).
+    fn upload(&self, mesh: &ChunkMesh) -> Option<GpuMesh> {
+        if mesh.indices.is_empty() {
+            return None;
+        }
+        let verts = Self::vertices(mesh);
         let vertices = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("vertices"),
                 contents: bytemuck::cast_slice(&verts),
-                usage: wgpu::BufferUsages::VERTEX,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             });
         let indices = self
             .device

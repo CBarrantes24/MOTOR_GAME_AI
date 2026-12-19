@@ -14,6 +14,9 @@
 //! Internamente las posiciones están en vóxeles (como [`Personaje`]); la API
 //! pública que ven los guiones está en metros.
 
+pub mod animacion;
+
+use animacion::{Animador, Entrada, Esqueleto};
 use glam::{IVec3, Mat4, Vec2, Vec3};
 use motor_escena::{Escena, TipoActor};
 use motor_fisica::{Intencion, Personaje};
@@ -344,6 +347,8 @@ pub struct Actor {
     espera: f32,
     mordido: bool,
     lado: f32,
+    /// Estado de la animación (esqueleto, mezcla de clips).
+    pub anim: Animador,
 }
 
 impl Actor {
@@ -356,17 +361,35 @@ impl Actor {
         self.cuerpo.posicion + Vec3::new(0.0, self.cuerpo.alto * 0.55, 0.0)
     }
 
-    /// Transformación de su malla (metros): de pie mirando a `yaw`, o tendido si murió.
+    /// Transformación de su malla (metros): en su sitio mirando a `yaw`; si
+    /// muere, el cuerpo se va desplomando hasta quedar tendido.
     pub fn transformacion(&self) -> Mat4 {
         let p = self.cuerpo.posicion * VOXEL_SIZE;
-        let giro = Mat4::from_rotation_y(self.yaw);
-        if self.vivo() {
-            Mat4::from_translation(p) * giro
-        } else {
-            Mat4::from_translation(p + Vec3::new(0.0, 0.14, 0.0))
-                * giro
-                * Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2)
+        Mat4::from_translation(p)
+            * Mat4::from_rotation_y(self.yaw)
+            * self.anim.transformacion_caida()
+    }
+
+    fn entrada_anim(&self) -> Entrada {
+        let v = Vec2::new(self.cuerpo.velocidad.x, self.cuerpo.velocidad.z).length() * VOXEL_SIZE;
+        Entrada {
+            velocidad: v,
+            en_suelo: self.cuerpo.en_suelo,
+            vivo: self.vivo(),
+            zombie: self.tipo == TipoActor::Zombie,
+            apuntando: self.arma.a_distancia()
+                && self.objetivo.is_some()
+                && matches!(self.estado, EstadoActor::Ataca | EstadoActor::Persigue),
+            fusil: self.arma == Arma::Fusil,
         }
+    }
+
+    /// Malla del personaje en su pose actual (metros, espacio del modelo):
+    /// va con [`Actor::transformacion`]. Siempre tiene la misma cantidad de
+    /// vértices para su tipo ([`animacion::vertices_de`]).
+    pub fn malla(&self, ropa: [f32; 3]) -> ChunkMesh {
+        let pose = self.anim.pose(self.entrada_anim());
+        animacion::malla_posada(&ESQUELETO, self.tipo, ropa, &pose)
     }
 
     fn aplicar_perfil(&mut self, t: TipoActor) {
@@ -759,6 +782,7 @@ impl Actores {
             espera: azar(&mut self.rng) * 3.0,
             mordido: false,
             lado: if azar(&mut self.rng) < 0.5 { -1.0 } else { 1.0 },
+            anim: Animador::default(),
         };
         a.aplicar_perfil(tipo);
         self.indice.insert(id, self.lista.len());
@@ -940,6 +964,7 @@ impl Actores {
                     return;
                 }
                 a.salud -= cantidad;
+                a.anim.golpeado();
                 if let Some(p) = por
                     && p != Blanco::Actor(id)
                 {
@@ -1150,6 +1175,8 @@ impl Actores {
                 }
                 // El cadáver también cae si le quitan el piso.
                 a.cuerpo.paso(mundo, Intencion::default(), dt);
+                let e = a.entrada_anim();
+                a.anim.actualizar(e, dt);
                 continue;
             }
             a.recarga -= dt;
@@ -1449,6 +1476,8 @@ impl Actores {
                     dt,
                 );
             }
+            let e = a.entrada_anim();
+            a.anim.actualizar(e, dt);
             if let Some((lo, hi)) = limites {
                 let p = &mut a.cuerpo.posicion;
                 let (x, z) = (p.x.clamp(lo.x, hi.x), p.z.clamp(lo.y, hi.y));
@@ -1487,6 +1516,7 @@ impl Actores {
             };
             match ataque {
                 Ataque::Cuerpo(b) => {
+                    self.lista[i].anim.atacar();
                     if tipo == TipoActor::Zombie {
                         self.contadores.mordidas += 1;
                     }
@@ -1506,6 +1536,7 @@ impl Actores {
                         continue;
                     }
                     self.contadores.disparos += 1;
+                    self.lista[i].anim.disparar();
                     let a = &self.lista[i];
                     let dist = d.length();
                     let movimiento = plano(a.cuerpo.velocidad).length() > v(1.0);
@@ -1574,6 +1605,7 @@ impl Actores {
             a.agresor = None;
             a.muerto_hace = 0.0;
             a.cuerpo.velocidad = Vec3::ZERO;
+            a.anim.levantarse();
             let (id, p) = (a.id, a.cuerpo.posicion * VOXEL_SIZE);
             self.contadores.infecciones += 1;
             self.evento(EventoActor::Infeccion {
@@ -1602,90 +1634,12 @@ fn fase(t: f32, id: u32) -> bool {
 
 // ---------------------------------------------------------------- mallas
 
-/// Caras de un cubo unitario: normal y 4 esquinas (antihorario visto desde fuera).
-const CARAS: [([f32; 3], [[f32; 3]; 4]); 6] = [
-    (
-        [1., 0., 0.],
-        [[1., 0., 0.], [1., 1., 0.], [1., 1., 1.], [1., 0., 1.]],
-    ),
-    (
-        [-1., 0., 0.],
-        [[0., 0., 1.], [0., 1., 1.], [0., 1., 0.], [0., 0., 0.]],
-    ),
-    (
-        [0., 1., 0.],
-        [[0., 1., 0.], [0., 1., 1.], [1., 1., 1.], [1., 1., 0.]],
-    ),
-    (
-        [0., -1., 0.],
-        [[0., 0., 1.], [0., 0., 0.], [1., 0., 0.], [1., 0., 1.]],
-    ),
-    (
-        [0., 0., 1.],
-        [[1., 0., 1.], [1., 1., 1.], [0., 1., 1.], [0., 0., 1.]],
-    ),
-    (
-        [0., 0., -1.],
-        [[0., 0., 0.], [0., 1., 0.], [1., 1., 0.], [1., 0., 0.]],
-    ),
-];
+/// El esqueleto humano que comparten todos los personajes.
+pub static ESQUELETO: std::sync::LazyLock<Esqueleto> = std::sync::LazyLock::new(Esqueleto::humano);
 
-fn caja(m: &mut ChunkMesh, min: [f32; 3], max: [f32; 3], color: [f32; 3]) {
-    let (a, b) = (Vec3::from_array(min), Vec3::from_array(max));
-    for (n, esquinas) in CARAS {
-        let base = m.positions.len() as u32;
-        for e in esquinas {
-            let p = a + (b - a) * Vec3::from_array(e);
-            m.positions.push(p.to_array());
-            m.normals.push(n);
-            m.colors.push(color);
-        }
-        m.indices
-            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
-    }
-}
-
-/// Malla de un personaje (metros, pies en el origen, mirando a +Z).
+/// Malla de un personaje en reposo (metros, pies en el origen, mirando a +Z).
 pub fn malla(tipo: TipoActor, ropa: [f32; 3]) -> ChunkMesh {
-    let mut m = ChunkMesh::default();
-    let zombie = tipo == TipoActor::Zombie;
-    let piel = if zombie {
-        [0.42, 0.55, 0.36]
-    } else {
-        [0.78, 0.58, 0.45]
-    };
-    let pantalon = if zombie {
-        [0.25, 0.24, 0.2]
-    } else {
-        [0.14, 0.16, 0.24]
-    };
-    let ropa = if zombie {
-        [ropa[0] * 0.6, ropa[1] * 0.6, ropa[2] * 0.6]
-    } else {
-        ropa
-    };
-    caja(&mut m, [-0.17, 0.0, -0.1], [-0.02, 0.85, 0.1], pantalon);
-    caja(&mut m, [0.02, 0.0, -0.1], [0.17, 0.85, 0.1], pantalon);
-    caja(&mut m, [-0.24, 0.85, -0.13], [0.24, 1.45, 0.13], ropa);
-    caja(&mut m, [-0.12, 1.47, -0.12], [0.12, 1.75, 0.12], piel);
-    if zombie {
-        // Brazos estirados hacia adelante.
-        caja(&mut m, [-0.34, 1.25, -0.06], [-0.23, 1.37, 0.55], piel);
-        caja(&mut m, [0.23, 1.25, -0.06], [0.34, 1.37, 0.55], piel);
-    } else {
-        caja(&mut m, [-0.36, 0.9, -0.07], [-0.25, 1.45, 0.07], ropa);
-        caja(&mut m, [0.25, 0.9, -0.07], [0.36, 1.45, 0.07], ropa);
-        let negro = [0.08, 0.08, 0.08];
-        match perfil(tipo).arma {
-            Arma::Pistola => caja(&mut m, [0.26, 1.15, 0.0], [0.34, 1.27, 0.3], negro),
-            Arma::Fusil => caja(&mut m, [0.24, 1.15, -0.15], [0.33, 1.27, 0.75], negro),
-            _ => {}
-        }
-        if tipo == TipoActor::Policia {
-            caja(&mut m, [-0.14, 1.72, -0.16], [0.14, 1.8, 0.16], ropa);
-        }
-    }
-    m
+    animacion::malla_posada(&ESQUELETO, tipo, ropa, &animacion::Pose::default())
 }
 
 #[cfg(test)]
