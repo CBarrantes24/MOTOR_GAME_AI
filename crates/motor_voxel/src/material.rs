@@ -34,10 +34,14 @@ pub enum Material {
     Asfalto = 8,
     /// Árboles, matorrales y zonas verdes de los cerros.
     Vegetacion = 9,
+    /// Escombro asentado: lo que cayó y quedó apilado. Pesa y se puede pisar,
+    /// pero no sostiene construcciones (un edificio no se apoya en su
+    /// propio montón de ruinas).
+    Escombro = 10,
 }
 
 impl Material {
-    pub const ALL: [Material; 10] = [
+    pub const ALL: [Material; 11] = [
         Material::Aire,
         Material::RocaBase,
         Material::Tierra,
@@ -48,6 +52,7 @@ impl Material {
         Material::Metal,
         Material::Asfalto,
         Material::Vegetacion,
+        Material::Escombro,
     ];
 
     #[inline]
@@ -61,6 +66,27 @@ impl Material {
     }
 
     /// Ancla estructural: lo conectado a un ancla no se cae.
+    /// En qué se convierte al asentarse como escombro.
+    pub fn como_escombro(self) -> Material {
+        match self {
+            Material::Aire | Material::RocaBase | Material::Tierra | Material::Vegetacion => self,
+            _ => Material::Escombro,
+        }
+    }
+
+    /// ¿Puede sostener una construcción apoyada encima? Todo lo sólido menos
+    /// el escombro suelto.
+    #[inline]
+    pub fn sostiene(self) -> bool {
+        self.is_solid() && self != Material::Escombro
+    }
+
+    /// ¿Es parte de una construcción (ni terreno, ni escombro, ni aire)?
+    #[inline]
+    pub fn es_construccion(self) -> bool {
+        self.is_solid() && !self.is_ground() && self != Material::Escombro
+    }
+
     #[inline]
     pub fn is_anchor(self) -> bool {
         self == Material::RocaBase
@@ -78,6 +104,7 @@ impl Material {
             Material::Concreto => 6,
             Material::Metal => 9,
             Material::RocaBase => 255,
+            Material::Escombro => 2,
         }
     }
 
@@ -103,6 +130,7 @@ impl Material {
             Material::Concreto => 1.0,
             Material::Metal => 2.5,
             Material::RocaBase => 10.0,
+            Material::Escombro => 0.1,
         }
     }
 
@@ -120,7 +148,16 @@ impl Material {
             Material::Concreto => 15.0,
             Material::Metal => 120.0,
             Material::RocaBase => 100.0,
+            Material::Escombro => 0.5,
         }
+    }
+
+    /// ¿Aguanta colgado (a tracción)? El concreto se asume armado.
+    pub fn resiste_traccion(self) -> bool {
+        matches!(
+            self,
+            Material::Madera | Material::Concreto | Material::Metal | Material::Vegetacion
+        )
     }
 
     /// Cuánto puede volar en horizontal sin apoyo debajo (metros): una losa
@@ -137,6 +174,7 @@ impl Material {
             Material::Concreto => 6.0,
             Material::Metal => 10.0,
             Material::RocaBase => 100.0,
+            Material::Escombro => 0.5,
         }
     }
 
@@ -153,6 +191,7 @@ impl Material {
             Material::Vidrio => 2500.0,
             Material::RocaBase => 2700.0,
             Material::Metal => 7850.0,
+            Material::Escombro => 1600.0,
         }
     }
 
@@ -169,6 +208,7 @@ impl Material {
             Material::Metal => [0.45, 0.47, 0.50],
             Material::Asfalto => [0.22, 0.22, 0.23],
             Material::Vegetacion => [0.25, 0.45, 0.18],
+            Material::Escombro => [0.50, 0.43, 0.37],
         }
     }
 }

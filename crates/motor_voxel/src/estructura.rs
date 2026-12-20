@@ -36,7 +36,7 @@ const DANADA: f32 = 0.65;
 const SEGURIDAD: f32 = 3.0;
 /// Cada tantos metros de construcción encima, el vuelo admisible baja a la mitad,
 /// a un tercio, etc.
-const METROS_POR_VUELO: f32 = 0.5;
+const METROS_POR_VUELO: f32 = 3.0;
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Capa {
@@ -148,9 +148,9 @@ fn medir(w: &World, z: IVec2) -> Medida {
                         for lx in lx0..=lx1 {
                             let c = ((base.x + lx - x0) + ZONA * (base.z + lz - z0)) as usize;
                             let m = ch.get(IVec3::new(lx, ly, lz));
-                            if m.is_solid() && !m.is_ground() {
+                            if m.es_construccion() {
                                 masa[k_y] += m.density() * vol * crate::GRAVEDAD;
-                                if abajo[c].is_solid() {
+                                if abajo[c].sostiene() {
                                     cap[k_y] += m.compressive_mpa() * 1.0e6 * area;
                                 }
                                 ymin = ymin.min(y);
@@ -177,6 +177,26 @@ fn medir(w: &World, z: IVec2) -> Medida {
         capas[k].alto_encima_m = (n - 1 - k) as f32 * VOXEL_SIZE;
     }
     Medida { y0: ymin, capas }
+}
+
+/// Suma capa por capa (por altura absoluta) varias medidas con pesos.
+fn combinar(medidas: &[(&Medida, f32)]) -> Medida {
+    let validas = medidas.iter().filter(|(m, _)| !m.capas.is_empty());
+    let y0 = validas.clone().map(|(m, _)| m.y0).min();
+    let y1 = validas.map(|(m, _)| m.y0 + m.capas.len() as i32).max();
+    let (Some(y0), Some(y1)) = (y0, y1) else {
+        return Medida::default();
+    };
+    let mut capas = vec![Capa::default(); (y1 - y0) as usize];
+    for (m, peso) in medidas {
+        for (k, c) in m.capas.iter().enumerate() {
+            let d = &mut capas[(m.y0 + k as i32 - y0) as usize];
+            d.capacidad += c.capacidad * peso;
+            d.carga += c.carga * peso;
+            d.alto_encima_m = d.alto_encima_m.max(c.alto_encima_m);
+        }
+    }
+    Medida { y0, capas }
 }
 
 /// Alturas (en chunks) que existen en una columna de chunks.
@@ -355,11 +375,10 @@ impl Estructuras {
                 Tipo::Dano { y, restante } => {
                     self.agrietar(w, ev.zona, y, &mut out, &mut dirty);
                     // ¿Sigue dañada, empeoró o se estabilizó?
-                    let Some(est) = self.zonas.get(&ev.zona) else {
+                    if !self.zonas.contains_key(&ev.zona) {
                         continue;
-                    };
-                    let actual = medir(w, ev.zona);
-                    match peor_capa(&actual, &est.referencia, est.multiplicador) {
+                    }
+                    match self.juzgar(w, ev.zona) {
                         Some((y2, e)) if e >= 1.0 => self.eventos.push(Evento {
                             espera: 0.2,
                             zona: ev.zona,
@@ -386,12 +405,50 @@ impl Estructuras {
         out
     }
 
-    fn evaluar(&mut self, w: &World, z: IVec2) {
-        let Some(est) = self.zonas.get(&z) else {
-            return;
+    /// Juzga la zona por sí sola y junto con sus 8 vecinas, y se queda con lo
+    /// menos grave: las losas reparten la carga, así que un hueco en un muro
+    /// solo tumba la zona si el entorno tampoco aguanta, y una zona entera no
+    /// cae solo porque la de al lado esté rota (para eso está la carga que
+    /// le pasan las vecinas al colapsar).
+    fn juzgar(&mut self, w: &World, z: IVec2) -> Option<(i32, f32)> {
+        if self
+            .zonas
+            .get(&z)?
+            .referencia
+            .capas
+            .iter()
+            .all(|c| c.capacidad <= 0.0)
+        {
+            return None;
+        }
+        let mut zonas = Vec::with_capacity(9);
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                let v = z + IVec2::new(dx, dz);
+                self.asegurar_referencia(w, v);
+                zonas.push(v);
+            }
+        }
+        let actuales: Vec<Medida> = zonas.iter().map(|v| medir(w, *v)).collect();
+        let refs: Vec<(&Medida, f32)> = zonas
+            .iter()
+            .map(|v| (&self.zonas[v].referencia, 1.0))
+            .collect();
+        let act: Vec<(&Medida, f32)> = actuales.iter().map(|m| (m, 1.0)).collect();
+        let est = &self.zonas[&z];
+        let mult = est.multiplicador;
+        let propia = peor_capa(&actuales[4], &est.referencia, mult)?;
+        let Some((_, entorno)) = peor_capa(&combinar(&act), &combinar(&refs), mult) else {
+            return Some((propia.0, propia.1.min(DANADA * 0.99)));
         };
-        let actual = medir(w, z);
-        if let Some((y, e)) = peor_capa(&actual, &est.referencia, est.multiplicador) {
+        Some((propia.0, propia.1.min(entorno)))
+    }
+
+    fn evaluar(&mut self, w: &World, z: IVec2) {
+        if !self.zonas.contains_key(&z) {
+            return;
+        }
+        if let Some((y, e)) = self.juzgar(w, z) {
             let ya = self
                 .eventos
                 .iter()
@@ -428,15 +485,36 @@ impl Estructuras {
         if portantes.is_empty() {
             return;
         }
-        let n = (portantes.len() / 25).max(1);
+        // Grietas en línea (escalonadas, como en un muro real) y no vóxeles
+        // sueltos al azar, que dejaban el edificio como un queso.
+        let largo = ((0.75 / VOXEL_SIZE) as usize).max(3);
+        let n = (portantes.len() / 25 / largo).max(1);
         let mut semillas = Vec::new();
         for _ in 0..n {
-            let p = portantes[(self.azar() % portantes.len() as u64) as usize];
-            let m = w.set(p, Material::Aire);
-            if m.is_solid() {
+            let mut p = portantes[(self.azar() % portantes.len() as u64) as usize];
+            let lado = if self.azar().is_multiple_of(2) {
+                IVec3::X
+            } else {
+                IVec3::Z
+            };
+            let signo = if self.azar().is_multiple_of(2) { 1 } else { -1 };
+            for _ in 0..largo {
+                let m = w.get(p);
+                if !m.es_construccion() {
+                    break;
+                }
+                w.set(p, Material::Aire);
                 out.destroyed.push((p, m));
                 mark_dirty(dirty, p);
                 semillas.extend(NEIGHBORS.map(|d| p + d));
+                // Baja en diagonal por el muro: de lado si sigue habiendo muro,
+                // si no, recto hacia abajo.
+                let al_lado = p + lado * signo - IVec3::Y;
+                p = if w.get(al_lado).is_solid() && !self.azar().is_multiple_of(3) {
+                    al_lado
+                } else {
+                    p - IVec3::Y
+                };
             }
         }
         // Una grieta puede cortar la última unión de algo con el suelo.
@@ -460,7 +538,7 @@ impl Estructuras {
         let (x0, z0) = (z.x * ZONA, z.y * ZONA);
         // Región para revisar voladizos: la zona más el mayor vuelo posible.
         // Más allá de 4 m de la zona se da por apoyado (borde de la región).
-        let vuelo = (4.0 / VOXEL_SIZE) as i32;
+        let vuelo = (8.0 / VOXEL_SIZE) as i32;
         let top = self
             .zonas
             .get(&z)
@@ -656,7 +734,7 @@ fn portantes(w: &World, z: IVec2, y0: i32, y1: i32) -> Vec<IVec3> {
             for dx in 0..ZONA {
                 let p = IVec3::new(x0 + dx, y, z0 + dz);
                 let m = w.get(p);
-                if m.is_solid() && !m.is_ground() && w.get(p - IVec3::Y).is_solid() {
+                if m.es_construccion() && w.get(p - IVec3::Y).sostiene() {
                     v.push(p);
                 }
             }
@@ -674,7 +752,7 @@ fn portantes_todos(w: &World, z: IVec2, y0: i32, y1: i32) -> Vec<IVec3> {
             for dx in 0..ZONA {
                 let p = IVec3::new(x0 + dx, y, z0 + dz);
                 let m = w.get(p);
-                if m.is_solid() && !m.is_ground() {
+                if m.es_construccion() {
                     v.push(p);
                 }
             }
@@ -719,7 +797,7 @@ impl Rejilla {
         let y = min.y - 1;
         for z in 0..dim.z * CELDA {
             for x in 0..dim.x * CELDA {
-                if w.get(IVec3::new(min.x + x, y, min.z + z)).is_solid() {
+                if w.get(IVec3::new(min.x + x, y, min.z + z)).sostiene() {
                     r.apoyada_abajo[(x / CELDA + dim.x * (z / CELDA)) as usize] = true;
                 }
             }
@@ -776,7 +854,7 @@ impl Rejilla {
                             for lx in a.x..=b.x {
                                 let l = IVec3::new(lx, ly, lz);
                                 let m = ch.get(l);
-                                if !m.is_solid() {
+                                if !m.is_solid() || m == Material::Escombro {
                                     continue;
                                 }
                                 let c = (base + l - self.min) / CELDA;
@@ -869,6 +947,10 @@ impl Rejilla {
                     // colgando hacia abajo cuesta el triple.
                     let nv = match vertical {
                         1 => v,
+                        // Colgar trabaja a tracción: el ladrillo, el vidrio o la
+                        // tierra no aguantan colgados; el concreto armado, la
+                        // madera y el metal sí, a un costo alto.
+                        -1 if !m.resiste_traccion() => continue,
                         -1 => v - 3 * costo(m, j),
                         _ => v - costo(m, j),
                     };
@@ -907,7 +989,7 @@ impl Rejilla {
                 for x in 0..CELDA {
                     let p = base + IVec3::new(x, y, z);
                     let m = w.get(p);
-                    if m.is_solid() && !m.is_ground() {
+                    if m.es_construccion() {
                         out.push(p);
                     }
                 }

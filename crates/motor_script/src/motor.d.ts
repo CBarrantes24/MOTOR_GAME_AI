@@ -40,6 +40,7 @@ type Material =
   | "tierra"
   | "asfalto"
   | "vegetacion"
+  | "escombro" // cascotes asentados: se pisan pero no sostienen construcciones
   | "roca_base"; // indestructible: el ancla de todo
 
 /** Clases de personaje. */

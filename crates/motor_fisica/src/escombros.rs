@@ -303,7 +303,7 @@ impl Escombros {
                 let centro = pose.transform_point(p.as_vec3() + Vec3::splat(0.5));
                 let celda = centro.floor().as_ivec3();
                 if !world.get(celda).is_solid() {
-                    world.set(celda, *m);
+                    world.set(celda, m.como_escombro());
                     puestos += 1;
                     colocados.push(celda);
                     // Su chunk, y el vecino solo si el vóxel toca el borde.

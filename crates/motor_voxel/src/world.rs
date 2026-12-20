@@ -371,15 +371,73 @@ impl World {
     /// vóxeles y los chunks a remallar.
     pub fn settle_debris(&mut self, debris: &Debris) -> (i32, Vec<IVec3>) {
         let fall = self.drop_distance(debris, 4096);
-        let mut dirty = FxHashSet::default();
-        for (p, m) in &debris.voxels {
-            let q = *p - IVec3::new(0, fall, 0);
-            self.set(q, *m);
-            mark_dirty(&mut dirty, q);
-        }
+        let (_, dirty) = self.asentar(&debris.voxels);
         let mut dirty: Vec<IVec3> = dirty.into_iter().collect();
         dirty.sort_by_key(|k| (k.y, k.z, k.x));
         (fall, dirty)
+    }
+
+    /// Deja caer cada vóxel por separado y lo derrama hacia los lados como un
+    /// montón de cascotes (talud de ~45°): los escombros no quedan apilados
+    /// con la forma del edificio que fueron. Devuelve dónde quedó cada uno.
+    pub fn asentar(&mut self, voxels: &[(IVec3, Material)]) -> (Vec<IVec3>, FxHashSet<IVec3>) {
+        const LADOS: [IVec3; 4] = [IVec3::X, IVec3::Z, IVec3::NEG_X, IVec3::NEG_Z];
+        let derrame = ((2.5 / VOXEL_SIZE) as usize).max(4);
+        let mut orden = voxels.to_vec();
+        orden.sort_by_key(|(p, _)| (p.y, p.z, p.x));
+        let mut puestos = Vec::with_capacity(orden.len());
+        let mut dirty = FxHashSet::default();
+        for (p, m) in orden {
+            if !m.is_solid() {
+                continue;
+            }
+            let mut q = self.caer(p);
+            if self.get(q).is_solid() {
+                continue; // no hay lugar (muy raro: dentro de algo sólido)
+            }
+            let giro = (p.x.wrapping_mul(73_856_093)
+                ^ p.y.wrapping_mul(83_492_791)
+                ^ p.z.wrapping_mul(19_349_663)) as u32 as usize;
+            for paso in 0..derrame {
+                // Un cascote encajado entre otros a veces se traba: el montón
+                // no queda liso. Uno suelto siempre rueda.
+                let encajado = LADOS
+                    .iter()
+                    .filter(|d| self.get(q + **d).is_solid())
+                    .count()
+                    >= 2;
+                if encajado && (giro >> (paso % 16)).is_multiple_of(3) {
+                    break;
+                }
+                let mut movido = false;
+                for k in 0..4 {
+                    let r = q + LADOS[(giro + paso + k) % 4];
+                    if !self.get(r).is_solid() && !self.get(r - IVec3::Y).is_solid() {
+                        q = self.caer(r);
+                        movido = true;
+                        break;
+                    }
+                }
+                if !movido {
+                    break;
+                }
+            }
+            self.set(q, m.como_escombro());
+            mark_dirty(&mut dirty, q);
+            puestos.push(q);
+        }
+        (puestos, dirty)
+    }
+
+    /// Baja desde `q` hasta quedar sobre algo sólido.
+    fn caer(&self, mut q: IVec3) -> IVec3 {
+        for _ in 0..4096 {
+            if self.get(q - IVec3::Y).is_solid() {
+                break;
+            }
+            q.y -= 1;
+        }
+        q
     }
 
     /// Recorre desde cada semilla; si el componente no llega a un ancla, se
@@ -449,9 +507,9 @@ impl World {
                 if d.voxels.is_empty() {
                     continue;
                 }
-                let (caida, cambiados) = self.settle_debris(&d);
+                let (puestos, cambiados) = self.asentar(&d.voxels);
                 dirty.extend(cambiados);
-                nuevas.extend(d.voxels.iter().map(|(p, _)| *p - IVec3::new(0, caida, 0)));
+                nuevas.extend(puestos);
             }
             semillas = nuevas;
         }
@@ -502,6 +560,9 @@ impl World {
             heap.push(Reverse((seed.y, seed.z, seed.x)));
             visited.insert(seed);
             let mut anchored = false;
+            // Una construcción no se sostiene en escombros sueltos; los
+            // escombros sí descansan sobre cualquier cosa.
+            let desde_escombro = self.get(seed) == Material::Escombro;
 
             while let Some(Reverse((y, z, x))) = heap.pop() {
                 let p = IVec3::new(x, y, z);
@@ -513,16 +574,33 @@ impl World {
                     anchored = true;
                     break;
                 }
+                let mp = self.get(p);
                 for n in NEIGHBORS {
                     let q = p + n;
-                    if self.get(q).is_solid() && visited.insert(q) {
+                    let mq = self.get(q);
+                    if !mq.is_solid()
+                        || (mq == Material::Escombro && mp != Material::Escombro && !desde_escombro)
+                    {
+                        continue;
+                    }
+                    if visited.insert(q) {
                         heap.push(Reverse((q.y, q.z, q.x)));
                     }
                 }
             }
 
             if anchored {
-                supported.extend(visited);
+                if desde_escombro {
+                    // Solo los escombros quedan probados: la construcción que
+                    // se cruzó pudo haberse alcanzado a través de ellos.
+                    supported.extend(
+                        visited
+                            .into_iter()
+                            .filter(|q| self.get(*q) == Material::Escombro),
+                    );
+                } else {
+                    supported.extend(visited);
+                }
                 continue;
             }
             taken.extend(order.iter().copied());
@@ -635,8 +713,11 @@ mod tests {
         assert_eq!(r.debris.len(), 1);
         let (fall, _) = w.settle_debris(&r.debris[0]);
         assert_eq!(fall, 1, "cae hasta apoyarse en el muñón de la columna");
-        assert_eq!(w.get(IVec3::new(5, 2, 5)), Material::Concreto);
+        // Queda como escombro sobre el muñón y se derrama: no conserva la
+        // forma de columna.
+        assert_eq!(w.get(IVec3::new(5, 2, 5)), Material::Escombro);
         assert_eq!(w.get(IVec3::new(5, 10, 5)), Material::Aire);
+        assert_eq!(w.get(IVec3::new(5, 6, 5)), Material::Aire);
     }
 
     #[test]
