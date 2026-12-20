@@ -41,6 +41,7 @@ type Material =
   | "asfalto"
   | "vegetacion"
   | "escombro" // cascotes asentados: se pisan pero no sostienen construcciones
+  | "acera" // andenes y senderos de concreto sobre el terreno (cuenta como suelo)
   | "roca_base"; // indestructible: el ancla de todo
 
 /** Clases de personaje. */

@@ -13,7 +13,7 @@
 //!
 //! Modos (variable de entorno `MOTOR_MALLA`, ver [`Modo`]):
 //! - `cubos`: todo con caras de cubo (por defecto).
-//! - `mixto`: terreno, vegetación y escombro suaves; construcciones en cubos.
+//! - `mixto`: terreno, calles, vegetación y escombro suaves; construcciones en cubos.
 //! - `suave`: todo suave (menos el vidrio).
 
 use crate::mesh::ChunkMesh;
@@ -74,7 +74,13 @@ pub fn fijar(modo: Modo, paso: Option<i32>) -> Result<(), String> {
     let c = (modo, paso.unwrap_or_else(paso_por_defecto));
     CONFIG
         .set(c)
-        .or_else(|_| if *CONFIG.get().unwrap() == c { Ok(()) } else { Err(()) })
+        .or_else(|_| {
+            if *CONFIG.get().unwrap() == c {
+                Ok(())
+            } else {
+                Err(())
+            }
+        })
         .map_err(|_| "la malla ya se configuró".to_string())
 }
 
@@ -105,7 +111,11 @@ pub fn desde_argumentos(args: &[String]) -> Result<Option<(Modo, Option<i32>)>, 
     let valor = |nombre: &str| {
         args.iter()
             .position(|a| a == nombre)
-            .map(|i| args.get(i + 1).cloned().ok_or(format!("falta el valor de {nombre}")))
+            .map(|i| {
+                args.get(i + 1)
+                    .cloned()
+                    .ok_or(format!("falta el valor de {nombre}"))
+            })
             .transpose()
     };
     let modo = valor("--malla")?.map(|t| Modo::leer(&t)).transpose()?;
@@ -123,7 +133,12 @@ pub fn es_suave(modo: Modo, m: Material) -> bool {
         Modo::Cubos => false,
         Modo::Mixto => matches!(
             m,
-            Material::Tierra | Material::Vegetacion | Material::RocaBase | Material::Escombro
+            Material::Tierra
+                | Material::Vegetacion
+                | Material::RocaBase
+                | Material::Escombro
+                | Material::Asfalto
+                | Material::Acera
         ),
         Modo::Suave => m.is_solid() && m != Material::Vidrio,
     }
@@ -173,12 +188,12 @@ impl Muestras {
                     let i = ((z * lado + y) * lado + x) as usize;
                     dens[i] = solidos as f32 / total;
                     if solidos > 0 {
-                        let usar = if vista.iter().any(|c| *c > 0) { &vista } else { &cuenta };
-                        let (k, _) = usar
-                            .iter()
-                            .enumerate()
-                            .max_by_key(|(_, c)| **c)
-                            .unwrap();
+                        let usar = if vista.iter().any(|c| *c > 0) {
+                            &vista
+                        } else {
+                            &cuenta
+                        };
+                        let (k, _) = usar.iter().enumerate().max_by_key(|(_, c)| **c).unwrap();
                         mat[i] = Material::from_u8(k as u8);
                     }
                 }
@@ -206,11 +221,66 @@ impl Muestras {
 
 const UMBRAL: f32 = 0.5;
 
+/// Faldas: en cada borde abierto de la superficie (donde termina este chunk,
+/// o junto a un rectángulo plano) cuelga una tira hacia dentro del sólido.
+/// Tapa las rendijas entre chunks de distinto nivel de detalle y las de las
+/// uniones en T, que si no dejan ver el cielo a través del terreno.
+fn faldas(mesh: &mut ChunkMesh, inicio: usize, escala: f32, key: IVec3) {
+    use rustc_hash::FxHashMap;
+    let q = |p: [f32; 3]| p.map(|c| (c * 512.0).round() as i32);
+    // Arista → (a, b en el orden del triángulo, veces usada).
+    type Arista = ([i32; 3], [i32; 3]);
+    let mut aristas: FxHashMap<Arista, (u32, u32, i32)> = FxHashMap::default();
+    for t in mesh.indices[inicio..].chunks_exact(3) {
+        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            let (pa, pb) = (q(mesh.positions[a as usize]), q(mesh.positions[b as usize]));
+            let clave = if pa < pb { (pa, pb) } else { (pb, pa) };
+            aristas.entry(clave).or_insert((a, b, 0)).2 += 1;
+        }
+    }
+    let hondo = escala * 0.75;
+    // Solo en el borde del chunk: dentro, las rendijas de las uniones en T
+    // son de menos de un píxel y no valen los triángulos.
+    let lado = CHUNK_SIZE as f32 * VOXEL_SIZE;
+    let min = key.as_vec3() * lado;
+    let max = min + Vec3::splat(lado);
+    let en_borde = |p: Vec3| {
+        (p - min).min_element() < escala * 1.01 || (max - p).min_element() < escala * 1.01
+    };
+    for (_, (a, b, n)) in aristas {
+        if n != 1
+            || !en_borde(Vec3::from_array(mesh.positions[a as usize]))
+            || !en_borde(Vec3::from_array(mesh.positions[b as usize]))
+        {
+            continue;
+        }
+        let mut ids = [0u32; 4];
+        for (j, (i, bajar)) in [(a, false), (b, false), (b, true), (a, true)]
+            .into_iter()
+            .enumerate()
+        {
+            let p = Vec3::from_array(mesh.positions[i as usize]);
+            let nrm = Vec3::from_array(mesh.normals[i as usize]);
+            let pos = if bajar { p - nrm * hondo } else { p };
+            ids[j] = mesh.positions.len() as u32;
+            mesh.positions.push(pos.to_array());
+            mesh.normals.push(nrm.to_array());
+            let c = mesh.colors[i as usize];
+            mesh.colors.push(c);
+        }
+        // El triángulo recorre a → b; la falda b → a → a' → b' queda con la
+        // cara hacia fuera del pedazo, que es desde donde se vería la rendija.
+        let [v0, v1, v2, v3] = ids;
+        mesh.indices.extend_from_slice(&[v1, v0, v3, v1, v3, v2]);
+    }
+}
+
 /// Agrega a `mesh` la superficie suave del chunk `key` para los materiales
 /// que [`es_suave`] acepta. `paso` en vóxeles (debe dividir a 32).
 pub fn mallar(world: &World, key: IVec3, modo: Modo, paso: i32, mesh: &mut ChunkMesh) {
     let n = CHUNK_SIZE / paso;
     let base = key * n;
+    let inicio = mesh.indices.len();
     // Bloques de base-1 a base+n+1: los que tocan las celdas del chunk.
     let m = Muestras::new(world, base - IVec3::ONE, n + 3, paso);
     let escala = paso as f32 * VOXEL_SIZE;
@@ -269,8 +339,42 @@ pub fn mallar(world: &World, key: IVec3, modo: Modo, paso: i32, mesh: &mut Chunk
                 mejor = k;
             }
         }
-        let mat = m.mat[m.idx(c + esquinas[mejor])];
-        (centro(c) + local * escala, normal, mat)
+        let pos = centro(c) + local * escala;
+        // Mejor aún: el material que se ve en la superficie. Bajar desde el
+        // vértice contra la normal hasta dar con sólido y subir por esa
+        // columna hasta su tope (en una ladera en escalones el tope es pasto
+        // aunque el costado del escalón sea tierra).
+        let superficie = |desde: Vec3| -> Option<Material> {
+            let mut v = desde + normal;
+            for _ in 0..paso * 3 {
+                let mut x = v.floor().as_ivec3();
+                // Solo materiales suaves: el pie de un muro de ladrillo no
+                // debe pintar el pasto de al lado.
+                if es_suave(modo, world.get(x)) {
+                    for _ in 0..paso * 2 {
+                        if !es_suave(modo, world.get(x + IVec3::Y)) {
+                            break;
+                        }
+                        x += IVec3::Y;
+                    }
+                    return Some(world.get(x));
+                }
+                v -= normal;
+            }
+            None
+        };
+        let v = pos / VOXEL_SIZE;
+        let p = paso as f32;
+        let mat = superficie(v)
+            .or_else(|| {
+                // Junto a un muro: mirar al lado.
+                [Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z]
+                    .iter()
+                    .find_map(|d| superficie(v + *d * p))
+            })
+            .or(Some(m.mat[m.idx(c + esquinas[mejor])]).filter(|m| es_suave(modo, *m)))
+            .unwrap_or(Material::Tierra);
+        (pos, normal, mat)
     };
     let mut dato = |c: IVec3| {
         let i = ci(c);
@@ -280,18 +384,36 @@ pub fn mallar(world: &World, key: IVec3, modo: Modo, paso: i32, mesh: &mut Chunk
     // Cuadriláteros planos horizontales: se juntan después en rectángulos
     // (como el mallado greedy de los cubos) para no gastar triángulos en el
     // piso plano. Clave: (altura de la muestra, hacia arriba, material).
-    let mut planos: rustc_hash::FxHashMap<(i32, bool, u8), Vec<(i32, i32)>> =
-        Default::default();
+    let mut planos: rustc_hash::FxHashMap<(u32, bool, u8), Vec<(i32, i32)>> = Default::default();
     let mut quads: Vec<([usize; 4], [IVec3; 4], Vec3)> = Vec::new();
 
     // Cada arista entre dos muestras con distinto lado de la superficie da un
     // cuadrilátero entre las 4 celdas que la comparten.
-    for z in 0..n {
-        for y in 0..n {
-            for x in 0..n {
+    // Las aristas son del chunk de su muestra de abajo; si el chunk vecino
+    // de abajo no existe (aire o borde del mapa), este chunk dibuja también
+    // las aristas que cruzan ese borde.
+    let sin_vecino: [bool; 3] = std::array::from_fn(|eje| {
+        let mut k = key;
+        k[eje] -= 1;
+        world.chunk(k).is_none()
+    });
+    let desde = IVec3::new(
+        -(sin_vecino[0] as i32),
+        -(sin_vecino[1] as i32),
+        -(sin_vecino[2] as i32),
+    );
+    for z in desde.z..n {
+        for y in desde.y..n {
+            for x in desde.x..n {
                 let q = base + IVec3::new(x, y, z);
                 let d0 = m.d(q);
+                let l = IVec3::new(x, y, z);
                 for eje in 0..3 {
+                    // Fuera del chunk solo se toman las aristas que cruzan
+                    // hacia él por ese eje.
+                    if (0..3).any(|o| l[o] < 0 && o != eje) {
+                        continue;
+                    }
                     let mut e = IVec3::ZERO;
                     e[eje] = 1;
                     let d1 = m.d(q + e);
@@ -312,12 +434,12 @@ pub fn mallar(world: &World, key: IVec3, modo: Modo, paso: i32, mesh: &mut Chunk
                     let celdas = [q - du - dv, q - dv, q, q - du];
                     let vs = celdas.map(&mut dato);
                     if eje == 1
-                        && vs.iter().all(|(p, nrm, _)| {
-                            nrm.x == 0.0 && nrm.z == 0.0 && p.y == vs[0].0.y
+                        && vs.iter().all(|(p, nrm, mat)| {
+                            nrm.x == 0.0 && nrm.z == 0.0 && p.y == vs[0].0.y && *mat == vs[0].2
                         })
                     {
                         planos
-                            .entry((q.y, s0, mat_solido as u8))
+                            .entry((vs[0].0.y.to_bits(), s0, vs[0].2 as u8))
                             .or_default()
                             .push((q.x, q.z));
                         continue;
@@ -352,9 +474,9 @@ pub fn mallar(world: &World, key: IVec3, modo: Modo, paso: i32, mesh: &mut Chunk
     }
 
     // Juntar los planos en rectángulos.
-    for ((qy, arriba, mat), celdas) in planos {
+    for ((y, arriba, mat), celdas) in planos {
         let mat = Material::from_u8(mat);
-        let y = dato(IVec3::new(celdas[0].0, qy, celdas[0].1)).0.y;
+        let y = f32::from_bits(y);
         let x0 = base.x;
         let z0 = base.z;
         let nn = n as usize;
@@ -393,7 +515,11 @@ pub fn mallar(world: &World, key: IVec3, modo: Modo, paso: i32, mesh: &mut Chunk
                 let bx = (x0 + (ux + w) as i32) as f32 * escala;
                 let az = (z0 + vz as i32) as f32 * escala;
                 let bz = (z0 + (vz + h) as i32) as f32 * escala;
-                let normal = if arriba { [0.0, 1.0, 0.0] } else { [0.0, -1.0, 0.0] };
+                let normal = if arriba {
+                    [0.0, 1.0, 0.0]
+                } else {
+                    [0.0, -1.0, 0.0]
+                };
                 let start = mesh.positions.len() as u32;
                 for (px, pz) in [(ax, az), (ax, bz), (bx, bz), (bx, az)] {
                     mesh.positions.push([px, y, pz]);
@@ -402,16 +528,29 @@ pub fn mallar(world: &World, key: IVec3, modo: Modo, paso: i32, mesh: &mut Chunk
                 }
                 // (ax,az) → (ax,bz) → (bx,bz) gira hacia +y.
                 if arriba {
-                    mesh.indices
-                        .extend_from_slice(&[start, start + 1, start + 2, start, start + 2, start + 3]);
+                    mesh.indices.extend_from_slice(&[
+                        start,
+                        start + 1,
+                        start + 2,
+                        start,
+                        start + 2,
+                        start + 3,
+                    ]);
                 } else {
-                    mesh.indices
-                        .extend_from_slice(&[start, start + 2, start + 1, start, start + 3, start + 2]);
+                    mesh.indices.extend_from_slice(&[
+                        start,
+                        start + 2,
+                        start + 1,
+                        start,
+                        start + 3,
+                        start + 2,
+                    ]);
                 }
                 ux += w;
             }
         }
     }
+    faldas(mesh, inicio, escala, key);
 }
 
 #[cfg(test)]
@@ -451,11 +590,79 @@ mod tests {
     #[test]
     fn las_construcciones_no_se_suavizan_en_mixto() {
         let mut w = World::new();
-        w.fill_box(IVec3::new(4, 4, 4), IVec3::new(10, 10, 10), Material::Ladrillo);
+        w.fill_box(
+            IVec3::new(4, 4, 4),
+            IVec3::new(10, 10, 10),
+            Material::Ladrillo,
+        );
         let mut s = ChunkMesh::default();
         mallar(&w, IVec3::ZERO, Modo::Mixto, 2, &mut s);
         assert_eq!(s.triangle_count(), 0);
         mallar(&w, IVec3::ZERO, Modo::Suave, 2, &mut s);
         assert!(s.triangle_count() > 0);
+    }
+}
+
+#[cfg(test)]
+mod estanca {
+    use super::*;
+    use rustc_hash::FxHashMap;
+
+    /// Aristas abiertas (usadas por un solo triángulo) de la malla unida de
+    /// varios chunks, sin contar las del borde de la zona.
+    pub fn aristas_abiertas(w: &World, keys: &[IVec3], modo: Modo, paso: i32) -> Vec<(Vec3, Vec3)> {
+        let mut aristas: FxHashMap<([i32; 3], [i32; 3]), i32> = FxHashMap::default();
+        let q = |p: [f32; 3]| p.map(|c| (c * 1000.0).round() as i32);
+        for &k in keys {
+            let m = crate::mesh::mesh_chunk_con(w, k, modo, paso);
+            for t in m.indices.chunks_exact(3) {
+                for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                    let (pa, pb) = (q(m.positions[a as usize]), q(m.positions[b as usize]));
+                    let clave = if pa < pb { (pa, pb) } else { (pb, pa) };
+                    *aristas.entry(clave).or_default() += 1;
+                }
+            }
+        }
+        aristas
+            .into_iter()
+            .filter(|(_, n)| *n == 1)
+            .map(|((a, b), _)| {
+                let f = |p: [i32; 3]| Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32) / 1000.0;
+                (f(a), f(b))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn terreno_escalonado_entre_chunks_queda_cerrado() {
+        let mut w = World::new();
+        // Ladera en escalones de 1 vóxel sobre 3x3 chunks, con pasto encima.
+        let n = CHUNK_SIZE * 3;
+        for z in 0..n {
+            for x in 0..n {
+                let h = 20 + (x + z * 2) / 7;
+                for y in 0..h {
+                    w.set(IVec3::new(x, y, z), Material::Tierra);
+                }
+                w.set(IVec3::new(x, h, z), Material::Vegetacion);
+            }
+        }
+        let keys: Vec<IVec3> = w.chunk_keys();
+        let abiertas = aristas_abiertas(&w, &keys, Modo::Mixto, 4);
+        // Solo valen aristas abiertas en el borde exterior de la zona.
+        let lado = n as f32 * VOXEL_SIZE;
+        let dentro: Vec<_> = abiertas
+            .iter()
+            .filter(|(a, b)| {
+                let ok = |p: &Vec3| p.x > 0.6 && p.z > 0.6 && p.x < lado - 0.6 && p.z < lado - 0.6;
+                ok(a) && ok(b)
+            })
+            .collect();
+        assert!(
+            dentro.is_empty(),
+            "{} aristas abiertas, p. ej. {:?}",
+            dentro.len(),
+            &dentro[..dentro.len().min(6)]
+        );
     }
 }

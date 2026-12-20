@@ -1971,6 +1971,8 @@ dependencies = [
  "motor_render",
  "motor_script",
  "motor_voxel",
+ "rayon",
+ "rustc-hash 2.1.5",
  "schemars",
  "serde",
  "serde_json",

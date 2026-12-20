@@ -23,3 +23,7 @@ motor_juego.workspace = true
 motor_actores.workspace = true
 motor_script.workspace = true
 wgpu.workspace = true
+
+[dev-dependencies]
+rayon.workspace = true
+rustc-hash.workspace = true

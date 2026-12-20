@@ -102,8 +102,21 @@ pub fn mesh_chunk_con(world: &World, key: IVec3, modo: Modo, paso: i32) -> Chunk
                         // con los vóxeles: se dibujan también las caras que dan
                         // contra material suave cerca de la superficie, para
                         // que no quede una rendija entre cubos y terreno.
-                        let junto_a_suave = suave::es_suave(modo, neighbor)
-                            && (1..=paso).any(|k| !world.get(base + nb + IVec3::Y * k).is_solid());
+                        let junto_a_suave = suave::es_suave(modo, neighbor) && {
+                            let g = base + nb;
+                            (1..=paso).any(|k| {
+                                [
+                                    IVec3::Y,
+                                    IVec3::NEG_Y,
+                                    IVec3::X,
+                                    IVec3::NEG_X,
+                                    IVec3::Z,
+                                    IVec3::NEG_Z,
+                                ]
+                                .iter()
+                                .any(|d| !world.get(g + *d * k).is_solid())
+                            })
+                        };
                         if face_visible(m, neighbor) || junto_a_suave {
                             visible = m as u8;
                         }

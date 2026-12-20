@@ -38,10 +38,13 @@ pub enum Material {
     /// pero no sostiene construcciones (un edificio no se apoya en su
     /// propio montón de ruinas).
     Escombro = 10,
+    /// Andenes, senderos y escaleras públicas: concreto vaciado sobre el
+    /// terreno. Cuenta como suelo (no como construcción).
+    Acera = 11,
 }
 
 impl Material {
-    pub const ALL: [Material; 11] = [
+    pub const ALL: [Material; 12] = [
         Material::Aire,
         Material::RocaBase,
         Material::Tierra,
@@ -53,6 +56,7 @@ impl Material {
         Material::Asfalto,
         Material::Vegetacion,
         Material::Escombro,
+        Material::Acera,
     ];
 
     #[inline]
@@ -105,6 +109,7 @@ impl Material {
             Material::Metal => 9,
             Material::RocaBase => 255,
             Material::Escombro => 2,
+            Material::Acera => 6,
         }
     }
 
@@ -113,7 +118,11 @@ impl Material {
     pub fn is_ground(self) -> bool {
         matches!(
             self,
-            Material::RocaBase | Material::Tierra | Material::Asfalto | Material::Vegetacion
+            Material::RocaBase
+                | Material::Tierra
+                | Material::Asfalto
+                | Material::Vegetacion
+                | Material::Acera
         )
     }
 
@@ -131,6 +140,7 @@ impl Material {
             Material::Metal => 2.5,
             Material::RocaBase => 10.0,
             Material::Escombro => 0.1,
+            Material::Acera => 1.0,
         }
     }
 
@@ -149,6 +159,7 @@ impl Material {
             Material::Metal => 120.0,
             Material::RocaBase => 100.0,
             Material::Escombro => 0.5,
+            Material::Acera => 15.0,
         }
     }
 
@@ -175,6 +186,7 @@ impl Material {
             Material::Metal => 10.0,
             Material::RocaBase => 100.0,
             Material::Escombro => 0.5,
+            Material::Acera => 2.0,
         }
     }
 
@@ -192,6 +204,7 @@ impl Material {
             Material::RocaBase => 2700.0,
             Material::Metal => 7850.0,
             Material::Escombro => 1600.0,
+            Material::Acera => 2300.0,
         }
     }
 
@@ -209,6 +222,7 @@ impl Material {
             Material::Asfalto => [0.22, 0.22, 0.23],
             Material::Vegetacion => [0.25, 0.45, 0.18],
             Material::Escombro => [0.50, 0.43, 0.37],
+            Material::Acera => [0.68, 0.67, 0.64],
         }
     }
 }

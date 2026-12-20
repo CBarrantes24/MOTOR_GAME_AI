@@ -241,8 +241,8 @@ fn ancho_via(tipo: &str) -> Option<(f32, Material)> {
         "tertiary" => (7.5, Material::Asfalto),
         "residential" | "unclassified" | "living_street" | "road" => (6.0, Material::Asfalto),
         "service" => (4.0, Material::Asfalto),
-        "pedestrian" => (5.0, Material::Concreto),
-        "footway" | "steps" | "path" | "cycleway" | "corridor" => (2.2, Material::Concreto),
+        "pedestrian" => (5.0, Material::Acera),
+        "footway" | "steps" | "path" | "cycleway" | "corridor" => (2.2, Material::Acera),
         "track" => (3.0, Material::Tierra),
         _ => return None,
     })

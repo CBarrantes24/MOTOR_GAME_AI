@@ -196,34 +196,35 @@ impl Ssao {
                 },
             ],
         });
-        let pipeline = |layout: &wgpu::BindGroupLayout, fs: &str, target: wgpu::ColorTargetState| {
-            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("ssao"),
-                bind_group_layouts: &[Some(layout)],
-                immediate_size: 0,
-            });
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(fs),
-                layout: Some(&pl),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_pantalla"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                primitive: Default::default(),
-                depth_stencil: None,
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some(fs),
-                    compilation_options: Default::default(),
-                    targets: &[Some(target)],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
+        let pipeline =
+            |layout: &wgpu::BindGroupLayout, fs: &str, target: wgpu::ColorTargetState| {
+                let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("ssao"),
+                    bind_group_layouts: &[Some(layout)],
+                    immediate_size: 0,
+                });
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(fs),
+                    layout: Some(&pl),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some("vs_pantalla"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    primitive: Default::default(),
+                    depth_stencil: None,
+                    multisample: Default::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some(fs),
+                        compilation_options: Default::default(),
+                        targets: &[Some(target)],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
         let pipeline_ao = pipeline(&layout_ao, "fs_ao", AO_FORMATO.into());
         // Multiplicar: destino = destino × oclusión.
         let multiplicar = wgpu::BlendComponent {
@@ -385,7 +386,11 @@ fn matriz_luz(sol: Vec3, centro: Vec3, r: f32) -> Mat4 {
     let rot = glam::camera::rh::view::look_at_mat4(Vec3::ZERO, -sol, arriba);
     let texel = 2.0 * r / LADO_SOMBRA as f32;
     let c = rot.transform_point3(centro);
-    let c = Vec3::new((c.x / texel).round() * texel, (c.y / texel).round() * texel, c.z);
+    let c = Vec3::new(
+        (c.x / texel).round() * texel,
+        (c.y / texel).round() * texel,
+        c.z,
+    );
     let lejos = r + ALTO_SOMBRA;
     let proj = glam::camera::rh::proj::directx::orthographic(
         c.x - r,
@@ -567,11 +572,12 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
-        let sombra_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("sombra"),
-            bind_group_layouts: &[Some(&sombra_layout), Some(&model_layout)],
-            immediate_size: 0,
-        });
+        let sombra_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("sombra"),
+                bind_group_layouts: &[Some(&sombra_layout), Some(&model_layout)],
+                immediate_size: 0,
+            });
         let sombra_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("sombra"),
             layout: Some(&sombra_pipeline_layout),

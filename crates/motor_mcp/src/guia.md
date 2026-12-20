@@ -103,6 +103,7 @@ informa como error, sin colgar el juego.
 | vidrio | 2500 | frágil | 0,5 m |
 | tierra, asfalto, vegetacion | — | suelo | — |
 | escombro | 1600 | no sostiene | — |
+| acera | 2300 | 15 (suelo) | — |
 | roca_base | indestructible | | |
 
 `explotar` solo rompe materiales con dureza menor o igual que `potencia`:
