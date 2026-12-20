@@ -38,6 +38,7 @@ cargo build --release
 ./target/release/motor-visor ejemplos/demolicion.json --demo
 ./target/release/motor rendimiento ejemplos/ciudad.json  # FPS sin ventana desde el punto de inicio (JSON)
 ./target/release/motor-visor ejemplos/ciudad.json --sin-vsync  # sin límite de FPS, para medir
+./target/release/motor-visor ejemplos/ciudad.json --perfil     # imprime cada 2 s cuánto cuesta cada parte del cuadro
 cargo test
 ```
 

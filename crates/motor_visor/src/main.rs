@@ -65,6 +65,8 @@ struct Estado {
     trazos: Vec<(GpuMesh, f32)>,
     inicio: Vec3,
     reaparecer: Option<f32>,
+    /// Con `--perfil`: milisegundos acumulados por parte del cuadro.
+    perfil: Option<Perfil>,
     ultimo: Instant,
     fps_t: Instant,
     fps_frames: u32,
@@ -194,6 +196,9 @@ impl App {
             mallas_actores: HashMap::new(),
             trazos: Vec::new(),
             reaparecer: None,
+            perfil: std::env::args()
+                .any(|a| a == "--perfil")
+                .then(Perfil::default),
             ultimo: Instant::now(),
             fps_t: Instant::now(),
             fps_frames: 0,
@@ -363,10 +368,14 @@ impl Estado {
         let vivo = self.actores.jugador.as_ref().is_none_or(|j| j.salud > 0.0);
         self.actores
             .fijar_jugador(self.personaje.posicion, self.caminando && vivo);
+        let t = Instant::now();
         let r = self
             .actores
             .paso(&mut self.mundo, &mut self.estructuras, dt);
+        self.medir(0, t);
+        let t = Instant::now();
         self.aplicar(r, None);
+        self.medir(1, t);
         let mut eventos = self.actores.tomar_eventos();
         self.mostrar_eventos(&eventos, dt);
 
@@ -411,6 +420,7 @@ impl Estado {
         }
 
         // Escombros: simular, mover sus mallas y pegar al mundo los que se detienen.
+        let t_escombros = Instant::now();
         let mut asentados: Vec<glam::IVec3> = Vec::new();
         for ev in self.escombros.paso(&mut self.mundo, dt) {
             match ev {
@@ -434,8 +444,19 @@ impl Estado {
                 self.renderer.set_transform(malla, m);
             }
         }
+        self.medir(2, t_escombros);
+        let t = Instant::now();
         self.sincronizar_actores();
+        self.medir(3, t);
         let _ = eventos;
+    }
+
+    fn medir(&mut self, parte: usize, t: Instant) {
+        if let Some(p) = &mut self.perfil {
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            p.suma[parte] += ms;
+            p.max[parte] = p.max[parte].max(ms);
+        }
     }
 
     /// Crea, anima, mueve o quita las mallas de los personajes. Los que están
@@ -537,6 +558,7 @@ impl Estado {
             .collect();
         // Streaming: cargar lo que se ve desde aquí y soltar lo lejano.
         self.renderer.stream(&self.mundo, &self.camara);
+        let t_render = Instant::now();
         let stats = self.renderer.render(
             &view,
             self.config.width,
@@ -546,6 +568,30 @@ impl Estado {
         );
         self.window.pre_present_notify();
         self.renderer.queue.present(frame);
+        self.medir(4, t_render);
+        if let Some(p) = &mut self.perfil {
+            p.cuadros += 1;
+            if p.desde.elapsed().as_secs_f32() >= 2.0 {
+                let n = p.cuadros.max(1) as f64;
+                println!(
+                    "[perfil] {} cuadros | ms medio/máx: personajes {:.1}/{:.1}, remallar {:.1}/{:.1}, escombros {:.1}/{:.1}, poses {:.1}/{:.1}, dibujar {:.1}/{:.1} | {} personajes, {} escombros",
+                    p.cuadros,
+                    p.suma[0] / n,
+                    p.max[0],
+                    p.suma[1] / n,
+                    p.max[1],
+                    p.suma[2] / n,
+                    p.max[2],
+                    p.suma[3] / n,
+                    p.max[3],
+                    p.suma[4] / n,
+                    p.max[4],
+                    self.actores.vivos(),
+                    self.escombros.activos()
+                );
+                *p = Perfil::default();
+            }
+        }
 
         self.fps_frames += 1;
         let t = self.fps_t.elapsed().as_secs_f32();
@@ -728,4 +774,23 @@ fn trazo(a: Vec3, b: Vec3) -> mesh::ChunkMesh {
         ]);
     }
     m
+}
+
+/// Tiempos por parte del cuadro (para `--perfil`).
+struct Perfil {
+    suma: [f64; 5],
+    max: [f64; 5],
+    cuadros: u32,
+    desde: Instant,
+}
+
+impl Default for Perfil {
+    fn default() -> Self {
+        Perfil {
+            suma: [0.0; 5],
+            max: [0.0; 5],
+            cuadros: 0,
+            desde: Instant::now(),
+        }
+    }
 }

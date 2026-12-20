@@ -580,7 +580,7 @@ fn hay_piso(mundo: &World, p: Vec3, hondo: f32) -> bool {
 }
 
 /// Puntos (metros) al aire libre para repartir `n` personajes: columnas cuya
-/// superficie más alta es calle o tierra (no techos ni copas de árboles), dentro de
+/// superficie más alta es calle, tierra o pasto (no techos ni copas de árboles), dentro de
 /// `radio` metros de `centro` (vóxeles) o en todo el mapa.
 fn al_aire_libre(
     mundo: &World,
@@ -609,13 +609,19 @@ fn al_aire_libre(
             continue;
         }
         let y = piso(mundo, v(x), v(z), v(400.0));
-        let suelo = mundo.get(IVec3::new(
-            v(x).floor() as i32,
-            y as i32 - 1,
-            v(z).floor() as i32,
-        ));
-        if matches!(suelo, Material::Asfalto | Material::Tierra) {
-            let _ = y;
+        let (ix, iz) = (v(x).floor() as i32, v(z).floor() as i32);
+        let suelo = mundo.get(IVec3::new(ix, y as i32 - 1, iz));
+        // Suelo de verdad: bajo la superficie hay 1,5 m macizos (no una copa
+        // de árbol ni un alero con aire debajo). El relieve de los mapas reales
+        // es una cáscara de unos 2 m, así que no se pide más.
+        let macizo =
+            (2..=v(1.5) as i32).all(|k| mundo.get(IVec3::new(ix, y as i32 - k, iz)).is_solid());
+        if macizo
+            && matches!(
+                suelo,
+                Material::Asfalto | Material::Tierra | Material::Vegetacion
+            )
+        {
             out.push((x, None, z));
         }
     }
@@ -1187,7 +1193,10 @@ impl Actores {
 
             // --- Percepción (unas 4 veces por segundo, escalonada).
             if a.percibir <= 0.0 {
-                a.percibir = 0.2 + azar(&mut rng) * 0.15;
+                // Lejos del jugador (más de 150 m) mira menos seguido: nadie lo ve.
+                let lejos =
+                    jugador.is_some_and(|(p, _)| p.distance_squared(pos) > v(150.0) * v(150.0));
+                a.percibir = if lejos { 1.0 } else { 0.2 } + azar(&mut rng) * 0.15;
                 let es_hostil = |faccion: u16, b: Blanco| {
                     a.agresor == Some(b)
                         || facciones.relacion(a.faccion, faccion) == Relacion::Hostil
