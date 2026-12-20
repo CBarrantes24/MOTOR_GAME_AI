@@ -437,6 +437,39 @@ mod tests {
     }
 
     #[test]
+    fn edificio_generado_se_recorre_hasta_el_ultimo_piso() {
+        let e: motor_escena::Escena = serde_json::from_str(
+            r#"{ "nombre": "t", "suelo": { "ancho": 30, "fondo": 30 },
+                 "elementos": [ { "tipo": "edificio", "origen": [8, 0.75, 8], "ancho": 8, "fondo": 7, "pisos": 3 } ] }"#,
+        )
+        .unwrap();
+        let w = e.construir();
+        let suelo = crate::piso(&w, v(4.0), v(4.0), v(10.0));
+        let a = Vec3::new(v(4.0), suelo, v(4.0));
+        // Centro del tercer piso: buscar su superficie bajando desde el techo.
+        let (x, z) = (v(12.0), v(11.0));
+        let techo = crate::piso(&w, x, z, v(30.0));
+        let arriba = crate::piso(&w, x, z, techo - v(0.6));
+        assert!(arriba > suelo + v(5.0), "hay un tercer piso: {arriba}");
+        let meta = Vec3::new(x, arriba, z);
+        let r = ruta(
+            &w,
+            a,
+            meta,
+            Limites {
+                nodos: 30000,
+                ..Default::default()
+            },
+        )
+        .expect("hay ruta");
+        let fin = *r.last().unwrap();
+        assert!(
+            (fin - meta).length() < v(1.0),
+            "llega al tercer piso: {fin}, meta {meta}"
+        );
+    }
+
+    #[test]
     fn sin_salida_devuelve_none() {
         let mut w = suelo(20.0);
         let m = |x: f32| v(x) as i32;

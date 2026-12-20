@@ -578,6 +578,35 @@ pub(crate) fn construir_edificio(w: &mut World, b: &EdificioD) {
         o + IVec3::new(ax, top, fz),
         b.material_losas,
     );
+    // Escaleras junto al muro del fondo, si caben: 1 m de ancho y tanto largo
+    // como alto de piso. Los pisos pares e impares usan carriles vecinos
+    // para que el tramo de arriba no tape la cabeza del de abajo.
+    let ancho = 4; // 1 m en la cuadrícula de 25 cm
+    for piso in 0..b.pisos as i32 - 1 {
+        let pie_y = o.y + piso * h + 1;
+        let carril = (piso % 2) * ancho;
+        if ax - 1 > h + 1 && fz > 2 * ancho + 2 {
+            w.escalera(
+                IVec3::new(o.x + 1, pie_y, o.z + fz - 1 - carril),
+                IVec3::X,
+                IVec3::NEG_Z,
+                ancho,
+                h,
+                b.material_losas,
+                1,
+            );
+        } else if fz - 1 > h + 1 && ax > 2 * ancho + 2 {
+            w.escalera(
+                IVec3::new(o.x + ax - 1 - carril, pie_y, o.z + 1),
+                IVec3::Z,
+                IVec3::NEG_X,
+                ancho,
+                h,
+                b.material_losas,
+                1,
+            );
+        }
+    }
     // Puerta en la fachada frontal (z mínima), planta baja: 1 m x 2 m.
     if b.puerta {
         let mid = ax / 2;

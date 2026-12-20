@@ -1955,6 +1955,7 @@ dependencies = [
  "motor_voxel",
  "rustc-hash 2.1.5",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

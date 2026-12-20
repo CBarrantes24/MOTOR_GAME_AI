@@ -667,6 +667,46 @@ fn construir_edificio(
             }
         }
     }
+    // Escalera entre pisos: el primer tramo recto de 2 m de ancho (dos carriles) que quepa
+    // entero dentro, lejos de los muros. Si no cabe, el edificio queda con
+    // un solo piso accesible (como tantas casas).
+    if pisos >= 2 {
+        let ancho = vox(1.0).max(1);
+        let largo = alto_piso + 1;
+        let libre = |x: i32, z: i32| dentro.contains(&(x, z)) && !borde(x, z);
+        let paso = vox(0.5).max(1);
+        let mut tramo = None;
+        'buscar: for &(x, z) in &celdas {
+            if x.rem_euclid(paso) != 0 || z.rem_euclid(paso) != 0 || !libre(x, z) {
+                continue;
+            }
+            for (av, la) in [
+                (IVec3::X, IVec3::Z),
+                (IVec3::Z, IVec3::NEG_X),
+                (IVec3::NEG_X, IVec3::NEG_Z),
+                (IVec3::NEG_Z, IVec3::X),
+            ] {
+                let cabe = (0..largo).all(|k| {
+                    (0..2 * ancho).all(|j| {
+                        let q = IVec3::new(x, 0, z) + av * k + la * j;
+                        libre(q.x, q.z)
+                    })
+                });
+                if cabe {
+                    tramo = Some((IVec3::new(x, 0, z), av, la));
+                    break 'buscar;
+                }
+            }
+        }
+        if let Some((p0, av, la)) = tramo {
+            for p in 0..pisos - 1 {
+                // Carriles alternos: el tramo de arriba no tapa al de abajo.
+                let p0 = p0 + la * ((p % 2) * ancho);
+                let pie = IVec3::new(p0.x, base + p * alto_piso + GROSOR, p0.z);
+                w.escalera(pie, av, la, ancho, alto_piso, Material::Concreto, GROSOR);
+            }
+        }
+    }
     if let Some((_, (x, z))) = mejor {
         for &(bx, bz) in &celdas {
             // Puerta de ~1 m de ancho y 2 m de alto, atravesando el muro.

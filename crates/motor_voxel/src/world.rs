@@ -366,6 +366,39 @@ impl World {
         fall
     }
 
+    /// Escalera recta de un piso al siguiente: un peldaño de 1 vóxel de alto
+    /// por cada vóxel de avance (45°), `ancho` vóxeles hacia `lado`.
+    ///
+    /// `pie` es el primer vóxel libre sobre el piso de abajo, en la esquina
+    /// donde arranca; `subir` es la distancia entre las superficies de los
+    /// dos pisos. Abre en la losa de arriba (de `grosor_losa`) el hueco por
+    /// donde pasa la cabeza.
+    #[allow(clippy::too_many_arguments)]
+    pub fn escalera(
+        &mut self,
+        pie: IVec3,
+        avance: IVec3,
+        lado: IVec3,
+        ancho: i32,
+        subir: i32,
+        material: Material,
+        grosor_losa: i32,
+    ) {
+        for k in 0..subir {
+            for j in 0..ancho {
+                let base = pie + avance * k + lado * j;
+                // Hueco en la losa de arriba sobre todo el tramo.
+                for y in (pie.y + subir - grosor_losa)..(pie.y + subir) {
+                    self.set(IVec3::new(base.x, y, base.z), Material::Aire);
+                }
+                // El peldaño: macizo desde el piso hasta su huella.
+                for y in pie.y..=pie.y + k {
+                    self.set(IVec3::new(base.x, y, base.z), material);
+                }
+            }
+        }
+    }
+
     /// Deja caer el escombro hasta que toque el suelo u otra estructura y lo
     /// vuelve a poner en el mundo como cascote estático. Devuelve la caída en
     /// vóxeles y los chunks a remallar.
