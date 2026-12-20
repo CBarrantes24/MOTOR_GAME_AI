@@ -212,7 +212,7 @@ impl Material {
     pub fn color(self) -> [f32; 3] {
         match self {
             Material::Aire => [0.0, 0.0, 0.0],
-            Material::RocaBase => [0.25, 0.25, 0.27],
+            Material::RocaBase => [0.38, 0.35, 0.31],
             Material::Tierra => [0.40, 0.30, 0.20],
             Material::Concreto => [0.62, 0.62, 0.60],
             Material::Ladrillo => [0.62, 0.30, 0.20],

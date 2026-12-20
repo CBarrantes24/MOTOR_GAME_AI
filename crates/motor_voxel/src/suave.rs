@@ -146,15 +146,97 @@ pub fn es_suave(modo: Modo, m: Material) -> bool {
 
 /// Densidad (fracción sólida) y material dominante de cada bloque de
 /// `paso`³ vóxeles alrededor de un chunk.
-struct Muestras {
+pub struct Muestras {
     /// Índice del primer bloque (en bloques).
     min: IVec3,
     lado: i32,
+    paso: i32,
     dens: Vec<f32>,
     mat: Vec<Material>,
+    /// Bloques cuyos vóxeles se dibujan como cubos: pedazos sueltos (un
+    /// terrón, escombro esparcido) que la superficie suave no representa o
+    /// convertiría en picos.
+    suelto: Vec<bool>,
 }
 
+/// Margen de bloques alrededor del chunk: los que usa la malla (1) más los
+/// que hacen falta para decidir qué está suelto (2).
+const MARGEN: i32 = 3;
+
 impl Muestras {
+    /// Muestras del chunk `key` con bloques de `paso` vóxeles.
+    pub fn del_chunk(world: &World, key: IVec3, paso: i32) -> Self {
+        let n = CHUNK_SIZE / paso;
+        let mut m = Self::new(
+            world,
+            key * n - IVec3::splat(MARGEN),
+            n + 2 * MARGEN + 1,
+            paso,
+        );
+        m.sueltos();
+        m
+    }
+
+    /// ¿El vóxel `v` (coordenadas del mundo) se dibuja como cubo aunque su
+    /// material sea suave?
+    #[inline]
+    pub fn es_suelto(&self, v: IVec3) -> bool {
+        let q = v.div_euclid(IVec3::splat(self.paso));
+        self.suelto[self.idx(q)]
+    }
+
+    fn vecinos(&self, i: IVec3) -> [IVec3; 6] {
+        [
+            i + IVec3::X,
+            i - IVec3::X,
+            i + IVec3::Y,
+            i - IVec3::Y,
+            i + IVec3::Z,
+            i - IVec3::Z,
+        ]
+    }
+
+    /// Marca los bloques sueltos. Un bloque lleno sin ningún vecino lleno se
+    /// vacía para la superficie (saldría un rombo flotante) y se dibuja en
+    /// cubos; un bloque casi vacío lejos de la superficie también.
+    fn sueltos(&mut self) {
+        let crudo = self.dens.clone();
+        let l = self.lado;
+        for z in 1..l - 1 {
+            for y in 1..l - 1 {
+                for x in 1..l - 1 {
+                    let p = IVec3::new(x, y, z);
+                    let q = self.min + p;
+                    let i = self.idx(q);
+                    if crudo[i] >= UMBRAL
+                        && self.vecinos(q).iter().all(|v| crudo[self.idx(*v)] < UMBRAL)
+                    {
+                        self.dens[i] = 0.0;
+                        self.suelto[i] = true;
+                    }
+                }
+            }
+        }
+        for z in 2..l - 2 {
+            for y in 2..l - 2 {
+                for x in 2..l - 2 {
+                    let p = IVec3::new(x, y, z);
+                    let q = self.min + p;
+                    let i = self.idx(q);
+                    if crudo[i] > 0.0
+                        && self.dens[i] < UMBRAL
+                        && self
+                            .vecinos(q)
+                            .iter()
+                            .all(|v| self.dens[self.idx(*v)] < UMBRAL)
+                    {
+                        self.suelto[i] = true;
+                    }
+                }
+            }
+        }
+    }
+
     fn new(world: &World, min: IVec3, lado: i32, paso: i32) -> Self {
         let n = (lado * lado * lado) as usize;
         let mut dens = vec![0.0; n];
@@ -202,8 +284,10 @@ impl Muestras {
         Self {
             min,
             lado,
+            paso,
             dens,
             mat,
+            suelto: vec![false; n],
         }
     }
 
@@ -277,12 +361,17 @@ fn faldas(mesh: &mut ChunkMesh, inicio: usize, escala: f32, key: IVec3) {
 
 /// Agrega a `mesh` la superficie suave del chunk `key` para los materiales
 /// que [`es_suave`] acepta. `paso` en vóxeles (debe dividir a 32).
-pub fn mallar(world: &World, key: IVec3, modo: Modo, paso: i32, mesh: &mut ChunkMesh) {
+pub fn mallar(
+    world: &World,
+    key: IVec3,
+    modo: Modo,
+    paso: i32,
+    m: &Muestras,
+    mesh: &mut ChunkMesh,
+) {
     let n = CHUNK_SIZE / paso;
     let base = key * n;
     let inicio = mesh.indices.len();
-    // Bloques de base-1 a base+n+1: los que tocan las celdas del chunk.
-    let m = Muestras::new(world, base - IVec3::ONE, n + 3, paso);
     let escala = paso as f32 * VOXEL_SIZE;
     let centro = |q: IVec3| (q.as_vec3() + Vec3::splat(0.5)) * escala;
 
@@ -572,7 +661,14 @@ mod tests {
         }
         let mut cubos = ChunkMesh::default();
         let mut s = ChunkMesh::default();
-        mallar(&w, IVec3::ZERO, Modo::Mixto, 2, &mut s);
+        mallar(
+            &w,
+            IVec3::ZERO,
+            Modo::Mixto,
+            2,
+            &Muestras::del_chunk(&w, IVec3::ZERO, 2),
+            &mut s,
+        );
         let c = crate::mesh::mesh_chunk_con(&w, IVec3::ZERO, Modo::Cubos, 1);
         cubos.indices = c.indices;
         assert!(s.triangle_count() > 50, "{}", s.triangle_count());
@@ -596,9 +692,23 @@ mod tests {
             Material::Ladrillo,
         );
         let mut s = ChunkMesh::default();
-        mallar(&w, IVec3::ZERO, Modo::Mixto, 2, &mut s);
+        mallar(
+            &w,
+            IVec3::ZERO,
+            Modo::Mixto,
+            2,
+            &Muestras::del_chunk(&w, IVec3::ZERO, 2),
+            &mut s,
+        );
         assert_eq!(s.triangle_count(), 0);
-        mallar(&w, IVec3::ZERO, Modo::Suave, 2, &mut s);
+        mallar(
+            &w,
+            IVec3::ZERO,
+            Modo::Suave,
+            2,
+            &Muestras::del_chunk(&w, IVec3::ZERO, 2),
+            &mut s,
+        );
         assert!(s.triangle_count() > 0);
     }
 }

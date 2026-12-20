@@ -59,9 +59,14 @@ pub fn mesh_chunk_nivel(world: &World, key: IVec3, nivel: usize) -> ChunkMesh {
 /// Malla con un modo y paso dados (ver [`suave`]).
 pub fn mesh_chunk_con(world: &World, key: IVec3, modo: Modo, paso: i32) -> ChunkMesh {
     let mut mesh = ChunkMesh::default();
-    if modo != Modo::Cubos {
-        suave::mallar(world, key, modo, paso, &mut mesh);
+    let muestras = (modo != Modo::Cubos).then(|| suave::Muestras::del_chunk(world, key, paso));
+    if let Some(m) = &muestras {
+        suave::mallar(world, key, modo, paso, m, &mut mesh);
     }
+    // ¿Este vóxel va en cubos? Los de material suave solo si están sueltos.
+    let en_cubos = |m: Material, p: IVec3| {
+        !suave::es_suave(modo, m) || muestras.as_ref().is_some_and(|s| s.es_suelto(p))
+    };
     let Some(chunk) = world.chunk(key) else {
         return mesh;
     };
@@ -89,7 +94,7 @@ pub fn mesh_chunk_con(world: &World, key: IVec3, modo: Modo, paso: i32) -> Chunk
                     local[va] = v;
                     let m = chunk.get(local);
                     let mut visible = 0u8;
-                    if m.is_solid() && !suave::es_suave(modo, m) {
+                    if m.is_solid() && en_cubos(m, base + local) {
                         let nb = local + normal;
                         let inside =
                             nb.cmpge(IVec3::ZERO).all() && nb.cmplt(IVec3::splat(CHUNK_SIZE)).all();
@@ -102,7 +107,7 @@ pub fn mesh_chunk_con(world: &World, key: IVec3, modo: Modo, paso: i32) -> Chunk
                         // con los vóxeles: se dibujan también las caras que dan
                         // contra material suave cerca de la superficie, para
                         // que no quede una rendija entre cubos y terreno.
-                        let junto_a_suave = suave::es_suave(modo, neighbor) && {
+                        let junto_a_suave = !en_cubos(neighbor, base + nb) && {
                             let g = base + nb;
                             (1..=paso).any(|k| {
                                 [
