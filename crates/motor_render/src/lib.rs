@@ -50,14 +50,15 @@ impl Camera {
     }
 
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
-        let view = glam::camera::rh::view::look_to_mat4(self.position, self.forward(), Vec3::Y);
-        let proj = glam::camera::rh::proj::directx::perspective(
-            self.fov_y,
-            aspect.max(0.01),
-            0.05,
-            2000.0,
-        );
-        proj * view
+        self.proj(aspect) * self.view()
+    }
+
+    pub fn view(&self) -> Mat4 {
+        glam::camera::rh::view::look_to_mat4(self.position, self.forward(), Vec3::Y)
+    }
+
+    pub fn proj(&self, aspect: f32) -> Mat4 {
+        glam::camera::rh::proj::directx::perspective(self.fov_y, aspect.max(0.01), 0.05, 2000.0)
     }
 
     /// Posición en coordenadas de vóxel (para lanzar rayos contra el mundo).
@@ -105,7 +106,180 @@ struct Globals {
     sun_dir: [f32; 4],
     sky: [f32; 4],
     fog: [f32; 4],
+    /// Matrices de luz de cada cascada de sombras.
+    luz: [[[f32; 4]; 4]; CASCADAS],
+    /// x, y = tamaño de un texel de cada cascada (m); z = 1 si hay sombras.
+    sombra: [f32; 4],
 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SsaoU {
+    proj: [[f32; 4]; 4],
+    inv_proj: [[f32; 4]; 4],
+    tam: [f32; 4],
+    params: [f32; 4],
+}
+
+/// Recursos que dependen del tamaño de la imagen.
+struct Pantalla {
+    w: u32,
+    h: u32,
+    depth: wgpu::TextureView,
+    ao: wgpu::TextureView,
+    grupo_ao: wgpu::BindGroup,
+    grupo_aplicar: wgpu::BindGroup,
+}
+
+/// Oclusión ambiental en pantalla: pipelines y uniformes.
+struct Ssao {
+    uniformes: wgpu::Buffer,
+    layout_ao: wgpu::BindGroupLayout,
+    layout_aplicar: wgpu::BindGroupLayout,
+    pipeline_ao: wgpu::RenderPipeline,
+    pipeline_aplicar: wgpu::RenderPipeline,
+    lineal: wgpu::Sampler,
+}
+
+const AO_FORMATO: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+
+impl Ssao {
+    fn new(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ssao"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("ssao.wgsl").into()),
+        });
+        let uniforme = wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let prof = wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Depth,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let layout_ao = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ssao"),
+            entries: &[uniforme, prof],
+        });
+        let layout_aplicar = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ssao aplicar"),
+            entries: &[
+                uniforme,
+                prof,
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let pipeline = |layout: &wgpu::BindGroupLayout, fs: &str, target: wgpu::ColorTargetState| {
+            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ssao"),
+                bind_group_layouts: &[Some(layout)],
+                immediate_size: 0,
+            });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(fs),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_pantalla"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(fs),
+                    compilation_options: Default::default(),
+                    targets: &[Some(target)],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let pipeline_ao = pipeline(&layout_ao, "fs_ao", AO_FORMATO.into());
+        // Multiplicar: destino = destino × oclusión.
+        let multiplicar = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Zero,
+            dst_factor: wgpu::BlendFactor::Src,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let pipeline_aplicar = pipeline(
+            &layout_aplicar,
+            "fs_aplicar",
+            wgpu::ColorTargetState {
+                format: color_format,
+                blend: Some(wgpu::BlendState {
+                    color: multiplicar,
+                    alpha: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::Zero,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                }),
+                write_mask: wgpu::ColorWrites::ALL,
+            },
+        );
+        let uniformes = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ssao"),
+            size: std::mem::size_of::<SsaoU>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let lineal = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ssao"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+        Self {
+            uniformes,
+            layout_ao,
+            layout_aplicar,
+            pipeline_ao,
+            pipeline_aplicar,
+            lineal,
+        }
+    }
+}
+
+/// Cascadas del mapa de sombras del sol y radio (m) que cubre cada una.
+const CASCADAS: usize = 2;
+const RADIO_CASCADA: [f32; CASCADAS] = [28.0, 140.0];
+/// Lado en texeles de cada cascada.
+const LADO_SOMBRA: u32 = 2048;
+/// Distancia extra hacia el sol para que entren los que proyectan sombra
+/// desde fuera de la cascada (edificios altos).
+const ALTO_SOMBRA: f32 = 160.0;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -176,7 +350,52 @@ pub struct Renderer {
     pub lod_distance: f32,
     /// Chunks que se pueden mallar por cuadro (el resto espera al siguiente).
     pub stream_budget: usize,
-    depth: Option<(wgpu::TextureView, u32, u32)>,
+    pantalla: Option<Pantalla>,
+    /// Oclusión ambiental en pantalla (rincones y contactos más oscuros).
+    pub oclusion: bool,
+    ssao: Ssao,
+    /// Sol con sombras (mapa de sombras en cascadas). Apagarlo ahorra una
+    /// pasada por cascada.
+    pub sombras: bool,
+    sombra_pipeline: wgpu::RenderPipeline,
+    /// Una vista por cascada (para dibujar en ella) y sus uniformes.
+    sombra_capas: Vec<(wgpu::TextureView, wgpu::Buffer, wgpu::BindGroup)>,
+    /// Matriz con la que se dibujó cada cascada (la lejana se redibuja
+    /// cada `CADA_LEJANA` cuadros) y si ya hay algo dibujado.
+    sombra_luces: [Option<Mat4>; CASCADAS],
+}
+
+/// La cascada lejana cambia poco de un cuadro a otro: se redibuja cada
+/// tantos cuadros, o antes si la cámara se salió de su zona central.
+const CADA_LEJANA: u64 = 3;
+
+/// Opciones de calidad que se pueden apagar con una variable de entorno
+/// (`MOTOR_SOMBRAS=0`, `MOTOR_OCLUSION=0`).
+fn activado(var: &str) -> bool {
+    !matches!(std::env::var(var).as_deref(), Ok("0" | "no" | "false"))
+}
+
+/// Matriz de luz de una cascada de radio `r` alrededor de `centro`, alineada a
+/// texeles para que las sombras no tiemblen al mover la cámara.
+fn matriz_luz(sol: Vec3, centro: Vec3, r: f32) -> Mat4 {
+    let sol = sol.normalize();
+    let arriba = if sol.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
+    // Orientación fija (no depende del centro) y luego se mueve el centro
+    // en pasos de un texel.
+    let rot = glam::camera::rh::view::look_at_mat4(Vec3::ZERO, -sol, arriba);
+    let texel = 2.0 * r / LADO_SOMBRA as f32;
+    let c = rot.transform_point3(centro);
+    let c = Vec3::new((c.x / texel).round() * texel, (c.y / texel).round() * texel, c.z);
+    let lejos = r + ALTO_SOMBRA;
+    let proj = glam::camera::rh::proj::directx::orthographic(
+        c.x - r,
+        c.x + r,
+        c.y - r,
+        c.y + r,
+        -c.z - lejos,
+        -c.z + r + 8.0,
+    );
+    proj * rot
 }
 
 impl Renderer {
@@ -205,8 +424,81 @@ impl Renderer {
         };
         let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("globals"),
-            entries: &[uniform_entry(wgpu::ShaderStages::VERTEX_FRAGMENT)],
+            entries: &[
+                uniform_entry(wgpu::ShaderStages::VERTEX_FRAGMENT),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+            ],
         });
+        let sombra_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("sombra"),
+            entries: &[uniform_entry(wgpu::ShaderStages::VERTEX)],
+        });
+        let sombra_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sombras"),
+            size: wgpu::Extent3d {
+                width: LADO_SOMBRA,
+                height: LADO_SOMBRA,
+                depth_or_array_layers: CASCADAS as u32,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let sombra_vista = sombra_tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        let sombra_muestreo = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("sombras"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+        let sombra_capas: Vec<_> = (0..CASCADAS as u32)
+            .map(|i| {
+                let vista = sombra_tex.create_view(&wgpu::TextureViewDescriptor {
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    base_array_layer: i,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                });
+                let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("sombra"),
+                    size: std::mem::size_of::<Globals>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let grupo = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("sombra"),
+                    layout: &sombra_layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: buf.as_entire_binding(),
+                    }],
+                });
+                (vista, buf, grupo)
+            })
+            .collect();
         let model_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("model"),
             entries: &[uniform_entry(wgpu::ShaderStages::VERTEX)],
@@ -220,10 +512,20 @@ impl Renderer {
         let globals_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("globals"),
             layout: &globals_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: globals.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: globals.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&sombra_vista),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&sombra_muestreo),
+                },
+            ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("voxel"),
@@ -265,6 +567,44 @@ impl Renderer {
             multiview_mask: None,
             cache: None,
         });
+        let sombra_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("sombra"),
+            bind_group_layouts: &[Some(&sombra_layout), Some(&model_layout)],
+            immediate_size: 0,
+        });
+        let sombra_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sombra"),
+            layout: Some(&sombra_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_sombra"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Vertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &attributes,
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: Default::default(),
+                bias: wgpu::DepthBiasState {
+                    constant: 2,
+                    slope_scale: 1.5,
+                    clamp: 0.0,
+                },
+            }),
+            multisample: Default::default(),
+            fragment: None,
+            multiview_mask: None,
+            cache: None,
+        });
         let identity = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("identidad"),
             contents: bytemuck::bytes_of(&Model {
@@ -280,6 +620,7 @@ impl Renderer {
                 resource: identity.as_entire_binding(),
             }],
         });
+        let ssao = Ssao::new(&device, color_format);
         Self {
             device,
             queue,
@@ -295,7 +636,13 @@ impl Renderer {
             // 384 vóxeles: 48 m con vóxeles de 12,5 cm, 24 m con 6,25 cm.
             lod_distance: 384.0 * VOXEL_SIZE,
             stream_budget: 192,
-            depth: None,
+            pantalla: None,
+            oclusion: activado("MOTOR_OCLUSION"),
+            ssao,
+            sombras: activado("MOTOR_SOMBRAS"),
+            sombra_pipeline,
+            sombra_capas,
+            sombra_luces: [None; CASCADAS],
         }
     }
 
@@ -647,31 +994,81 @@ impl Renderer {
         self.levels.iter().map(|n| n.meshes.len()).sum()
     }
 
-    fn depth_view(&mut self, width: u32, height: u32) -> wgpu::TextureView {
-        if let Some((view, w, h)) = &self.depth
-            && *w == width
-            && *h == height
+    fn pantalla(&mut self, width: u32, height: u32) -> &Pantalla {
+        if let Some(p) = &self.pantalla
+            && p.w == width
+            && p.h == height
         {
-            return view.clone();
+            return self.pantalla.as_ref().unwrap();
         }
-        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("depth"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
+        let tex = |label, w, h, format, usage| {
+            self.device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                })
+                .create_view(&Default::default())
+        };
+        let uso = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        let depth = tex("depth", width, height, DEPTH_FORMAT, uso);
+        let ao = tex("ao", width.div_ceil(2), height.div_ceil(2), AO_FORMATO, uso);
+        let s = &self.ssao;
+        let grupo_ao = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ssao"),
+            layout: &s.layout_ao,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: s.uniformes.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&depth),
+                },
+            ],
         });
-        let view = tex.create_view(&Default::default());
-        self.depth = Some((view.clone(), width, height));
-        view
+        let grupo_aplicar = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ssao aplicar"),
+            layout: &s.layout_aplicar,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: s.uniformes.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&depth),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&ao),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&s.lineal),
+                },
+            ],
+        });
+        self.pantalla = Some(Pantalla {
+            w: width,
+            h: height,
+            depth,
+            ao,
+            grupo_ao,
+            grupo_aplicar,
+        });
+        self.pantalla.as_ref().unwrap()
     }
 
     /// Dibuja el mundo y las mallas extra (escombros) en `target`.
@@ -687,18 +1084,122 @@ impl Renderer {
         let a = self.atmosphere;
         let view_proj = camera.view_proj(width as f32 / height.max(1) as f32);
         let frustum = Frustum::new(view_proj, camera.position, a.fog_end);
+        let sombras = self.sombras && a.sun_dir.y > 0.05;
+        let frame = self.frame;
+        let mut redibujar = [true; CASCADAS];
+        let luces: [Mat4; CASCADAS] = std::array::from_fn(|i| {
+            let r = RADIO_CASCADA[i];
+            // Centrada un poco por delante de la cámara: ahí está lo que se ve.
+            let mut f = camera.forward();
+            f.y = 0.0;
+            let centro = camera.position + f.normalize_or_zero() * r * 0.5;
+            let nueva = matriz_luz(a.sun_dir, centro, r);
+            if i > 0
+                && let Some(vieja) = self.sombra_luces[i]
+            {
+                // ¿Sigue la cámara dentro de la mitad central de la vieja?
+                let p = vieja.project_point3(camera.position);
+                if !frame.is_multiple_of(CADA_LEJANA) && p.x.abs() < 0.5 && p.y.abs() < 0.5 {
+                    redibujar[i] = false;
+                    return vieja;
+                }
+            }
+            nueva
+        });
         let globals = Globals {
             view_proj: view_proj.to_cols_array_2d(),
             camera_pos: camera.position.extend(1.0).to_array(),
             sun_dir: a.sun_dir.extend(0.0).to_array(),
             sky: [a.sky[0], a.sky[1], a.sky[2], 1.0],
             fog: [a.fog_start, a.fog_end, 0.0, 0.0],
+            luz: luces.map(|m| m.to_cols_array_2d()),
+            sombra: [
+                2.0 * RADIO_CASCADA[0] / LADO_SOMBRA as f32,
+                2.0 * RADIO_CASCADA[1] / LADO_SOMBRA as f32,
+                if sombras { 1.0 } else { 0.0 },
+                0.0,
+            ],
         };
         self.queue
             .write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
-        let depth = self.depth_view(width, height);
+        let proj = camera.proj(width as f32 / height.max(1) as f32);
+        self.queue.write_buffer(
+            &self.ssao.uniformes,
+            0,
+            bytemuck::bytes_of(&SsaoU {
+                proj: proj.to_cols_array_2d(),
+                inv_proj: proj.inverse().to_cols_array_2d(),
+                tam: [
+                    width as f32,
+                    height as f32,
+                    width.div_ceil(2) as f32,
+                    height.div_ceil(2) as f32,
+                ],
+                params: [1.2, 1.5, a.fog_end.min(120.0), 0.0],
+            }),
+        );
+        let oclusion = self.oclusion;
+        self.pantalla(width, height);
+        let pantalla = self.pantalla.as_ref().unwrap();
+        let depth = &pantalla.depth;
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
+        for (i, luz) in luces.iter().enumerate() {
+            if !redibujar[i] && sombras {
+                continue;
+            }
+            self.sombra_luces[i] = Some(*luz);
+            let (vista, buf, grupo) = &self.sombra_capas[i];
+            let mut g = globals;
+            g.view_proj = luz.to_cols_array_2d();
+            self.queue.write_buffer(buf, 0, bytemuck::bytes_of(&g));
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("sombra"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: vista,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            if !sombras {
+                continue;
+            }
+            pass.set_pipeline(&self.sombra_pipeline);
+            pass.set_bind_group(0, grupo, &[]);
+            pass.set_bind_group(1, &self.identity_group, &[]);
+            let caja = CajaLuz::new(*luz);
+            for &(n, k) in &self.draw_list {
+                let Some((m, _)) = self.levels[n].meshes.get(&k) else {
+                    continue;
+                };
+                let l = Self::lado(n);
+                let min = k.as_vec3() * l;
+                if !caja.toca(min, min + Vec3::splat(l)) {
+                    continue;
+                }
+                pass.set_vertex_buffer(0, m.vertices.slice(..));
+                pass.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..m.index_count, 0, 0..1);
+                stats.sombra_draws += 1;
+            }
+            for m in extra {
+                match &m.model {
+                    Some((_, g)) => pass.set_bind_group(1, g, &[]),
+                    None => pass.set_bind_group(1, &self.identity_group, &[]),
+                }
+                pass.set_vertex_buffer(0, m.vertices.slice(..));
+                pass.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..m.index_count, 0, 0..1);
+                stats.sombra_draws += 1;
+            }
+        }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("mundo"),
@@ -717,7 +1218,7 @@ impl Renderer {
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &depth,
+                    view: depth,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Store,
@@ -760,8 +1261,82 @@ impl Renderer {
                 stats.triangles += m.index_count as u64 / 3;
             }
         }
+        if oclusion {
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("ssao"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &pantalla.ao,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.ssao.pipeline_ao);
+                pass.set_bind_group(0, &pantalla.grupo_ao, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ssao aplicar"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.ssao.pipeline_aplicar);
+            pass.set_bind_group(0, &pantalla.grupo_aplicar, &[]);
+            pass.draw(0..3, 0..1);
+        }
         self.queue.submit([encoder.finish()]);
         stats
+    }
+}
+
+/// Volumen que ve una cámara de luz ortográfica, para saber qué pedazos
+/// proyectan sombra dentro de una cascada.
+struct CajaLuz {
+    m: Mat4,
+}
+
+impl CajaLuz {
+    fn new(m: Mat4) -> Self {
+        Self { m }
+    }
+
+    /// ¿La caja `min..max` cae (aunque sea en parte) dentro del volumen?
+    fn toca(&self, min: Vec3, max: Vec3) -> bool {
+        let c = (min + max) * 0.5;
+        let h = (max - min) * 0.5;
+        let p = self.m.project_point3(c);
+        // Medio ancho de la caja en cada eje del volumen (la proyección es
+        // ortográfica: afín).
+        let ex = Vec3::new(
+            self.m.row(0).truncate().abs().dot(h),
+            self.m.row(1).truncate().abs().dot(h),
+            self.m.row(2).truncate().abs().dot(h),
+        );
+        p.x + ex.x >= -1.0
+            && p.x - ex.x <= 1.0
+            && p.y + ex.y >= -1.0
+            && p.y - ex.y <= 1.0
+            && p.z + ex.z >= 0.0
+            && p.z - ex.z <= 1.0
     }
 }
 
@@ -846,6 +1421,8 @@ impl Frustum {
 pub struct FrameStats {
     pub draws: u32,
     pub triangles: u64,
+    /// Dibujos en las pasadas de sombra.
+    pub sombra_draws: u32,
 }
 
 /// Resultado de [`benchmark`].

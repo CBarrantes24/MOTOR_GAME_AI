@@ -10,6 +10,7 @@
 //!   Ratón                mirar
 //!   W A S D              moverse
 //!   Espacio              saltar (caminando) / subir (volando)
+//!   O / P                sombras / oclusión ambiental (encender o apagar)
 //!   Shift                correr (caminando) / bajar (volando)
 //!   F                    alternar caminar / volar
 //!   Clic izquierdo       disparar el arma actual
@@ -666,6 +667,15 @@ impl ApplicationHandler for App {
                                 KeyCode::Digit2 => s.arma = 1,
                                 KeyCode::Digit3 => s.arma = 2,
                                 KeyCode::Space if !event.repeat => s.saltar = true,
+                                // Calidad: sombras y oclusión ambiental.
+                                KeyCode::KeyO if !event.repeat => {
+                                    s.renderer.sombras = !s.renderer.sombras;
+                                    eprintln!("sombras: {}", s.renderer.sombras);
+                                }
+                                KeyCode::KeyP if !event.repeat => {
+                                    s.renderer.oclusion = !s.renderer.oclusion;
+                                    eprintln!("oclusión ambiental: {}", s.renderer.oclusion);
+                                }
                                 KeyCode::KeyF if !event.repeat => {
                                     s.caminando = !s.caminando;
                                     if s.caminando {
