@@ -15,6 +15,7 @@
 //! pública que ven los guiones está en metros.
 
 pub mod animacion;
+pub mod navegacion;
 
 use animacion::{Animador, Entrada, Esqueleto};
 use glam::{IVec3, Mat4, Vec2, Vec3};
@@ -25,6 +26,9 @@ use motor_voxel::mesh::ChunkMesh;
 use motor_voxel::{Explosion, ExplosionResult, VOXEL_SIZE, World};
 use rustc_hash::FxHashMap;
 use serde::{Serialize, Serializer};
+
+/// Rutas A* como máximo por tick de IA (30 por segundo): reparte el costo.
+const RUTAS_POR_TICK: usize = 4;
 
 /// Metros a vóxeles.
 #[inline]
@@ -347,6 +351,11 @@ pub struct Actor {
     espera: f32,
     mordido: bool,
     lado: f32,
+    /// Puntos de la ruta A* que sigue (vóxeles), el destino para el que se
+    /// calculó y cuánto falta para poder recalcularla.
+    ruta: Vec<Vec3>,
+    ruta_meta: Option<Vec3>,
+    ruta_espera: f32,
     /// Estado de la animación (esqueleto, mezcla de clips).
     pub anim: Animador,
 }
@@ -788,6 +797,9 @@ impl Actores {
             espera: azar(&mut self.rng) * 3.0,
             mordido: false,
             lado: if azar(&mut self.rng) < 0.5 { -1.0 } else { 1.0 },
+            ruta: Vec::new(),
+            ruta_meta: None,
+            ruta_espera: 0.0,
             anim: Animador::default(),
         };
         a.aplicar_perfil(tipo);
@@ -1149,6 +1161,8 @@ impl Actores {
             .map(|j| (j.posicion, j.centro()));
 
         let mut ataques: Vec<(usize, Ataque)> = Vec::new();
+        // Rutas A* que se pueden calcular en este tick (el resto espera).
+        let mut rutas_libres = RUTAS_POR_TICK;
         let mut danos: Vec<(Blanco, f32, Option<Blanco>)> = Vec::new();
         let mut reanimar: Vec<usize> = Vec::new();
         let mut rng = self.rng;
@@ -1283,6 +1297,9 @@ impl Actores {
 
             // --- Conducta.
             let mut destino: Option<Vec3> = None;
+            // Solo los viajes con propósito usan rutas A*; pasear, huir o
+            // moverse de lado van derecho (es barato y no hace falta más).
+            let mut con_ruta = false;
             let mut correr = false;
             let mut mirar: Option<Vec3> = None;
             let herido = a.salud < 0.3 * a.salud_max;
@@ -1312,6 +1329,7 @@ impl Actores {
                     } else {
                         a.estado = EstadoActor::Persigue;
                         destino = Some(tp);
+                        con_ruta = true;
                         correr = true;
                     }
                 } else {
@@ -1320,6 +1338,7 @@ impl Actores {
                     if dist > alcance * 0.7 || !a.ve_objetivo {
                         a.estado = EstadoActor::Persigue;
                         destino = Some(tp);
+                        con_ruta = true;
                         correr = true;
                     } else if dist < v(5.0) {
                         a.estado = EstadoActor::Ataca;
@@ -1341,6 +1360,7 @@ impl Actores {
             } else if let Some(p) = a.investigar {
                 a.estado = EstadoActor::Investiga;
                 destino = Some(p);
+                con_ruta = true;
                 correr = a.tipo == TipoActor::Zombie;
                 if plano(p - pos).length() < v(1.5) {
                     a.investigar = None;
@@ -1351,6 +1371,7 @@ impl Actores {
                     Orden::Ir(p) => {
                         a.estado = EstadoActor::Va;
                         destino = Some(*p);
+                        con_ruta = true;
                         if plano(*p - pos).length() < v(0.8) {
                             a.orden = Orden::Quieto;
                         }
@@ -1359,6 +1380,7 @@ impl Actores {
                         a.estado = EstadoActor::Patrulla;
                         if let Some(p) = puntos.get(*k).copied() {
                             destino = Some(p);
+                            con_ruta = true;
                             if plano(p - pos).length() < v(1.0) {
                                 *k = (*k + 1) % puntos.len();
                             }
@@ -1386,9 +1408,55 @@ impl Actores {
                 }
             }
 
+            // --- Ruta: si el destino está lejos o a otra altura, seguir una
+            // ruta A* (rodea edificios, usa puertas y escaleras) en vez de ir
+            // en línea recta.
+            let mut paso_a = destino;
+            let mut saltar = false;
+            a.ruta_espera -= dt;
+            match destino {
+                Some(dst)
+                    if con_ruta
+                        && (plano(dst - pos).length() > v(2.5)
+                            || (dst.y - pos.y).abs() > v(1.5)) =>
+                {
+                    let movida = a.ruta_meta.is_none_or(|m| (m - dst).length() > v(2.0));
+                    if (movida || a.ruta.is_empty())
+                        && a.ruta_espera <= 0.0
+                        && rutas_libres > 0
+                        && a.cuerpo.en_suelo
+                    {
+                        rutas_libres -= 1;
+                        a.ruta = navegacion::ruta(mundo, pos, dst, navegacion::Limites::default())
+                            .unwrap_or_default();
+                        a.ruta_meta = Some(dst);
+                        // Sin ruta: ir derecho y volver a intentar en un rato.
+                        a.ruta_espera = if a.ruta.is_empty() { 4.0 } else { 0.8 };
+                    }
+                    while let Some(p) = a.ruta.first() {
+                        if plano(*p - pos).length() < v(0.35) && (p.y - pos.y).abs() < v(1.2) {
+                            a.ruta.remove(0);
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Some(p) = a.ruta.first() {
+                        paso_a = Some(*p);
+                        // Un escalón alto (o un muro bajo) en la ruta: saltar.
+                        if p.y > pos.y + v(0.45) && plano(*p - pos).length() < v(1.2) {
+                            saltar = true;
+                        }
+                    }
+                }
+                _ => {
+                    a.ruta.clear();
+                    a.ruta_meta = None;
+                }
+            }
+
             // --- Dirección: destino + separación de los vecinos + salir de atascos.
             let mut dir = Vec2::ZERO;
-            if let Some(dst) = destino {
+            if let Some(dst) = paso_a {
                 let d = plano(dst - pos);
                 if d.length() > v(0.3) {
                     dir = d.normalize();
@@ -1415,7 +1483,6 @@ impl Actores {
             } else {
                 a.atasco = (a.atasco - dt * 0.5).max(0.0);
             }
-            let mut saltar = false;
             if a.atasco > 0.25 && a.cuerpo.en_suelo {
                 saltar = true;
             }
@@ -1424,6 +1491,9 @@ impl Actores {
                 a.desvio_signo = if azar(&mut rng) < 0.5 { -1.0 } else { 1.0 };
                 a.atasco = 0.0;
                 a.paseo = None;
+                // La ruta no sirvió (algo nuevo en el camino): recalcular.
+                a.ruta.clear();
+                a.ruta_espera = 0.0;
             }
             if a.desvio > 0.0 {
                 a.desvio -= dt;
@@ -1701,6 +1771,80 @@ mod tests {
         let civil = a.get(c).unwrap();
         assert_eq!(civil.tipo, TipoActor::Zombie, "el mordido no se levantó");
         assert!(a.get(z).unwrap().vivo());
+    }
+
+    #[test]
+    fn rodea_un_muro_largo_para_llegar() {
+        let mut w = plano_mundo(30.0);
+        let m = |x: f32| v(x) as i32;
+        // Muro de 3 m de alto entre el personaje y su destino; el paso está
+        // 10 m al costado.
+        w.fill_box(
+            IVec3::new(m(5.0), 1, m(-20.0)),
+            IVec3::new(m(5.25), m(3.0), m(10.0)),
+            Material::Concreto,
+        );
+        let mut a = Actores::new();
+        let id = a.aparecer(&w, TipoActor::Civil, Vec3::new(0.0, 0.0, 0.0), None, None);
+        let meta = Vec3::new(v(10.0), 1.0, 0.0);
+        a.get_mut(id).unwrap().orden = Orden::Ir(meta);
+        correr(&mut a, &mut w, 25.0);
+        let p = a.get(id).unwrap().cuerpo.posicion;
+        assert!(
+            plano(p - meta).length() < v(1.5),
+            "no llegó: {p} (meta {meta})"
+        );
+    }
+
+    #[test]
+    fn entra_por_la_puerta_y_sube_al_segundo_piso() {
+        let mut w = plano_mundo(30.0);
+        let m = |x: f32| v(x) as i32;
+        let g = m(0.25);
+        let (x0, z0, x1, z1, h) = (m(5.0), m(-5.0), m(15.0), m(5.0), m(6.0));
+        for (a, b) in [
+            (IVec3::new(x0, 1, z0), IVec3::new(x1, h, z0 + g)),
+            (IVec3::new(x0, 1, z1 - g), IVec3::new(x1, h, z1)),
+            (IVec3::new(x1 - g, 1, z0), IVec3::new(x1, h, z1)),
+            (IVec3::new(x0, 1, z0), IVec3::new(x0 + g, h, z1)),
+        ] {
+            w.fill_box(a, b, Material::Ladrillo);
+        }
+        // Puerta de 1 m × 2,1 m en el muro oeste, lejos de la línea recta.
+        w.fill_box(
+            IVec3::new(x0, 1, m(3.0)),
+            IVec3::new(x0 + g, m(2.1), m(4.0)),
+            Material::Aire,
+        );
+        // Losa a 3 m con hueco de escalera y la escalera (peldaños de 25 cm).
+        w.fill_box(
+            IVec3::new(x0, m(3.0), z0),
+            IVec3::new(x1, m(3.0) + g, z1),
+            Material::Concreto,
+        );
+        w.fill_box(
+            IVec3::new(m(11.0), m(3.0), m(-4.0)),
+            IVec3::new(m(12.0), m(3.0) + g, m(2.5)),
+            Material::Aire,
+        );
+        for k in 0..12 {
+            let zz = m(-4.0) + k * m(0.5);
+            w.fill_box(
+                IVec3::new(m(11.0), 1, zz),
+                IVec3::new(m(12.0), 1 + (k + 1) * m(0.25), zz + m(0.5)),
+                Material::Concreto,
+            );
+        }
+        let mut a = Actores::new();
+        let id = a.aparecer(&w, TipoActor::Civil, Vec3::new(0.0, 0.0, -3.0), None, None);
+        let meta = Vec3::new(v(7.0), (m(3.0) + g + 1) as f32, v(-3.0));
+        a.get_mut(id).unwrap().orden = Orden::Ir(meta);
+        correr(&mut a, &mut w, 30.0);
+        let p = a.get(id).unwrap().cuerpo.posicion;
+        assert!(
+            plano(p - meta).length() < v(1.5) && (p.y - meta.y).abs() < v(0.5),
+            "no llegó arriba: {p} (meta {meta})"
+        );
     }
 
     #[test]
