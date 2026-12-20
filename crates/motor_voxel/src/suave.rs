@@ -1,0 +1,392 @@
+//! Mallado suave (*surface nets*) sobre los mismos vóxeles.
+//!
+//! Los datos no cambian: la física, la destrucción y la estructura siguen
+//! trabajando con la cuadrícula de vóxeles. Solo cambia cómo se dibuja: en
+//! vez de caras de cubo, una superficie continua que pasa entre los vóxeles
+//! sólidos y el aire, con normales suaves.
+//!
+//! La superficie se puede calcular a una resolución más gruesa que la de los
+//! vóxeles (`paso`): con paso 4 y vóxeles de 12,5 cm, una celda de la malla
+//! mide 50 cm y su densidad es la fracción de sólido de los 4³ vóxeles que
+//! cubre. Así un cerro o un montón de escombro sale redondo y con pocos
+//! triángulos, y los agujeros de más de medio metro se siguen viendo.
+//!
+//! Modos (variable de entorno `MOTOR_MALLA`, ver [`Modo`]):
+//! - `cubos`: todo con caras de cubo (por defecto).
+//! - `mixto`: terreno, vegetación y escombro suaves; construcciones en cubos.
+//! - `suave`: todo suave (menos el vidrio).
+
+use crate::mesh::ChunkMesh;
+use crate::{CHUNK_SIZE, Material, VOXEL_SIZE, World};
+use glam::{IVec3, Vec3};
+use std::sync::OnceLock;
+
+/// Cómo se dibujan los vóxeles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Modo {
+    Cubos,
+    Mixto,
+    Suave,
+}
+
+/// Modo y paso (en vóxeles) elegidos con `MOTOR_MALLA` y `MOTOR_MALLA_PASO`.
+pub fn config() -> (Modo, i32) {
+    static C: OnceLock<(Modo, i32)> = OnceLock::new();
+    *C.get_or_init(|| {
+        let modo = match std::env::var("MOTOR_MALLA").as_deref() {
+            Ok("mixto") => Modo::Mixto,
+            Ok("suave") => Modo::Suave,
+            _ => Modo::Cubos,
+        };
+        let paso = std::env::var("MOTOR_MALLA_PASO")
+            .ok()
+            .and_then(|v| v.parse::<i32>().ok())
+            .filter(|p| [1, 2, 4, 8].contains(p))
+            .unwrap_or(if VOXEL_SIZE < 0.2 { 4 } else { 2 });
+        (modo, paso)
+    })
+}
+
+/// ¿Este material se dibuja con la malla suave en el modo dado?
+#[inline]
+pub fn es_suave(modo: Modo, m: Material) -> bool {
+    match modo {
+        Modo::Cubos => false,
+        Modo::Mixto => matches!(
+            m,
+            Material::Tierra | Material::Vegetacion | Material::RocaBase | Material::Escombro
+        ),
+        Modo::Suave => m.is_solid() && m != Material::Vidrio,
+    }
+}
+
+/// Densidad (fracción sólida) y material dominante de cada bloque de
+/// `paso`³ vóxeles alrededor de un chunk.
+struct Muestras {
+    /// Índice del primer bloque (en bloques).
+    min: IVec3,
+    lado: i32,
+    dens: Vec<f32>,
+    mat: Vec<Material>,
+}
+
+impl Muestras {
+    fn new(world: &World, min: IVec3, lado: i32, paso: i32) -> Self {
+        let n = (lado * lado * lado) as usize;
+        let mut dens = vec![0.0; n];
+        let mut mat = vec![Material::Aire; n];
+        let total = (paso * paso * paso) as f32;
+        let mut cuenta = [0u16; Material::ALL.len()];
+        // Materiales a la vista (con aire encima): el pasto de una capa
+        // tiene que dar el color aunque debajo haya más tierra.
+        let mut vista = [0u16; Material::ALL.len()];
+        for z in 0..lado {
+            for y in 0..lado {
+                for x in 0..lado {
+                    let b = (min + IVec3::new(x, y, z)) * paso;
+                    cuenta.fill(0);
+                    vista.fill(0);
+                    let mut solidos = 0;
+                    for dz in 0..paso {
+                        for dy in 0..paso {
+                            for dx in 0..paso {
+                                let m = world.get(b + IVec3::new(dx, dy, dz));
+                                if m.is_solid() {
+                                    solidos += 1;
+                                    cuenta[m as usize] += 1;
+                                    if !world.get(b + IVec3::new(dx, dy + 1, dz)).is_solid() {
+                                        vista[m as usize] += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let i = ((z * lado + y) * lado + x) as usize;
+                    dens[i] = solidos as f32 / total;
+                    if solidos > 0 {
+                        let usar = if vista.iter().any(|c| *c > 0) { &vista } else { &cuenta };
+                        let (k, _) = usar
+                            .iter()
+                            .enumerate()
+                            .max_by_key(|(_, c)| **c)
+                            .unwrap();
+                        mat[i] = Material::from_u8(k as u8);
+                    }
+                }
+            }
+        }
+        Self {
+            min,
+            lado,
+            dens,
+            mat,
+        }
+    }
+
+    #[inline]
+    fn idx(&self, q: IVec3) -> usize {
+        let l = q - self.min;
+        ((l.z * self.lado + l.y) * self.lado + l.x) as usize
+    }
+
+    #[inline]
+    fn d(&self, q: IVec3) -> f32 {
+        self.dens[self.idx(q)]
+    }
+}
+
+const UMBRAL: f32 = 0.5;
+
+/// Agrega a `mesh` la superficie suave del chunk `key` para los materiales
+/// que [`es_suave`] acepta. `paso` en vóxeles (debe dividir a 32).
+pub fn mallar(world: &World, key: IVec3, modo: Modo, paso: i32, mesh: &mut ChunkMesh) {
+    let n = CHUNK_SIZE / paso;
+    let base = key * n;
+    // Bloques de base-1 a base+n+1: los que tocan las celdas del chunk.
+    let m = Muestras::new(world, base - IVec3::ONE, n + 3, paso);
+    let escala = paso as f32 * VOXEL_SIZE;
+    let centro = |q: IVec3| (q.as_vec3() + Vec3::splat(0.5)) * escala;
+
+    // Vértice de cada celda (cubo entre 8 muestras q..q+1) que corta la
+    // superficie: se calcula una vez y se sube a la malla al usarlo.
+    let lado_c = n + 2;
+    let total = (lado_c * lado_c * lado_c) as usize;
+    let mut datos: Vec<Option<(Vec3, Vec3, Material)>> = vec![None; total];
+    let mut ids = vec![u32::MAX; total];
+    let ci = |c: IVec3| {
+        let l = c - (base - IVec3::ONE);
+        ((l.z * lado_c + l.y) * lado_c + l.x) as usize
+    };
+    let esquinas: [IVec3; 8] = std::array::from_fn(|i| {
+        IVec3::new((i & 1) as i32, ((i >> 1) & 1) as i32, ((i >> 2) & 1) as i32)
+    });
+    let calcular = |c: IVec3| -> (Vec3, Vec3, Material) {
+        let d: [f32; 8] = std::array::from_fn(|k| m.d(c + esquinas[k]));
+        // Promedio de los cruces en las 12 aristas.
+        let mut suma = Vec3::ZERO;
+        let mut cruces = 0;
+        for a in 0..8 {
+            for eje in 0..3 {
+                let b = a | (1 << eje);
+                if b == a {
+                    continue;
+                }
+                if (d[a] >= UMBRAL) != (d[b] >= UMBRAL) {
+                    let t = ((UMBRAL - d[a]) / (d[b] - d[a])).clamp(0.0, 1.0);
+                    suma += esquinas[a].as_vec3().lerp(esquinas[b].as_vec3(), t);
+                    cruces += 1;
+                }
+            }
+        }
+        let local = if cruces > 0 {
+            suma / cruces as f32
+        } else {
+            Vec3::splat(0.5)
+        };
+        // Normal: hacia donde baja la densidad (del sólido al aire).
+        let mut g = Vec3::ZERO;
+        for (k, e) in esquinas.iter().enumerate() {
+            let s = e.as_vec3() * 2.0 - Vec3::ONE;
+            g += s * d[k];
+        }
+        let normal = (-g).try_normalize().unwrap_or(Vec3::Y);
+        // Color: el de la muestra sólida más cercana a la superficie (la
+        // menos llena de las que pasan el umbral): así se ve el pasto y no la
+        // tierra de abajo.
+        let mut mejor = 0;
+        for k in 1..8 {
+            let (a, b) = (d[k] >= UMBRAL, d[mejor] >= UMBRAL);
+            if (a && !b) || (a && b && d[k] < d[mejor]) || (!a && !b && d[k] > d[mejor]) {
+                mejor = k;
+            }
+        }
+        let mat = m.mat[m.idx(c + esquinas[mejor])];
+        (centro(c) + local * escala, normal, mat)
+    };
+    let mut dato = |c: IVec3| {
+        let i = ci(c);
+        *datos[i].get_or_insert_with(|| calcular(c))
+    };
+
+    // Cuadriláteros planos horizontales: se juntan después en rectángulos
+    // (como el mallado greedy de los cubos) para no gastar triángulos en el
+    // piso plano. Clave: (altura de la muestra, hacia arriba, material).
+    let mut planos: rustc_hash::FxHashMap<(i32, bool, u8), Vec<(i32, i32)>> =
+        Default::default();
+    let mut quads: Vec<([usize; 4], [IVec3; 4], Vec3)> = Vec::new();
+
+    // Cada arista entre dos muestras con distinto lado de la superficie da un
+    // cuadrilátero entre las 4 celdas que la comparten.
+    for z in 0..n {
+        for y in 0..n {
+            for x in 0..n {
+                let q = base + IVec3::new(x, y, z);
+                let d0 = m.d(q);
+                for eje in 0..3 {
+                    let mut e = IVec3::ZERO;
+                    e[eje] = 1;
+                    let d1 = m.d(q + e);
+                    let (s0, s1) = (d0 >= UMBRAL, d1 >= UMBRAL);
+                    if s0 == s1 {
+                        continue;
+                    }
+                    let solido = if s0 { q } else { q + e };
+                    let mat_solido = m.mat[m.idx(solido)];
+                    if !es_suave(modo, mat_solido) {
+                        continue;
+                    }
+                    let (u, v) = ((eje + 1) % 3, (eje + 2) % 3);
+                    let mut du = IVec3::ZERO;
+                    du[u] = 1;
+                    let mut dv = IVec3::ZERO;
+                    dv[v] = 1;
+                    let celdas = [q - du - dv, q - dv, q, q - du];
+                    let vs = celdas.map(&mut dato);
+                    if eje == 1
+                        && vs.iter().all(|(p, nrm, _)| {
+                            nrm.x == 0.0 && nrm.z == 0.0 && p.y == vs[0].0.y
+                        })
+                    {
+                        planos
+                            .entry((q.y, s0, mat_solido as u8))
+                            .or_default()
+                            .push((q.x, q.z));
+                        continue;
+                    }
+                    let fuera = if s0 { e.as_vec3() } else { -e.as_vec3() };
+                    quads.push((celdas.map(ci), celdas, fuera));
+                }
+            }
+        }
+    }
+    for (idx, celdas, fuera) in quads {
+        let mut id = [0u32; 4];
+        for k in 0..4 {
+            if ids[idx[k]] == u32::MAX {
+                let (p, nrm, mat) = dato(celdas[k]);
+                ids[idx[k]] = mesh.positions.len() as u32;
+                mesh.positions.push(p.to_array());
+                mesh.normals.push(nrm.to_array());
+                mesh.colors.push(mat.color());
+            }
+            id[k] = ids[idx[k]];
+        }
+        // Orientar hacia el aire.
+        let p = |i: u32| Vec3::from_array(mesh.positions[i as usize]);
+        let nrm = (p(id[1]) - p(id[0])).cross(p(id[2]) - p(id[0]));
+        let [a, b, c, d] = if nrm.dot(fuera) >= 0.0 {
+            id
+        } else {
+            [id[3], id[2], id[1], id[0]]
+        };
+        mesh.indices.extend_from_slice(&[a, b, c, a, c, d]);
+    }
+
+    // Juntar los planos en rectángulos.
+    for ((qy, arriba, mat), celdas) in planos {
+        let mat = Material::from_u8(mat);
+        let y = dato(IVec3::new(celdas[0].0, qy, celdas[0].1)).0.y;
+        let x0 = base.x;
+        let z0 = base.z;
+        let nn = n as usize;
+        let mut mask = vec![false; nn * nn];
+        for (x, z) in celdas {
+            mask[(z - z0) as usize * nn + (x - x0) as usize] = true;
+        }
+        for vz in 0..nn {
+            let mut ux = 0;
+            while ux < nn {
+                if !mask[vz * nn + ux] {
+                    ux += 1;
+                    continue;
+                }
+                let mut w = 1;
+                while ux + w < nn && mask[vz * nn + ux + w] {
+                    w += 1;
+                }
+                let mut h = 1;
+                'crecer: while vz + h < nn {
+                    for k in 0..w {
+                        if !mask[(vz + h) * nn + ux + k] {
+                            break 'crecer;
+                        }
+                    }
+                    h += 1;
+                }
+                for dz in 0..h {
+                    for k in 0..w {
+                        mask[(vz + dz) * nn + ux + k] = false;
+                    }
+                }
+                // El cuadrilátero de la arista en la muestra q va de q a q+1
+                // (en bloques) en x y z.
+                let ax = (x0 + ux as i32) as f32 * escala;
+                let bx = (x0 + (ux + w) as i32) as f32 * escala;
+                let az = (z0 + vz as i32) as f32 * escala;
+                let bz = (z0 + (vz + h) as i32) as f32 * escala;
+                let normal = if arriba { [0.0, 1.0, 0.0] } else { [0.0, -1.0, 0.0] };
+                let start = mesh.positions.len() as u32;
+                for (px, pz) in [(ax, az), (ax, bz), (bx, bz), (bx, az)] {
+                    mesh.positions.push([px, y, pz]);
+                    mesh.normals.push(normal);
+                    mesh.colors.push(mat.color());
+                }
+                // (ax,az) → (ax,bz) → (bx,bz) gira hacia +y.
+                if arriba {
+                    mesh.indices
+                        .extend_from_slice(&[start, start + 1, start + 2, start, start + 2, start + 3]);
+                } else {
+                    mesh.indices
+                        .extend_from_slice(&[start, start + 2, start + 1, start, start + 3, start + 2]);
+                }
+                ux += w;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn un_cerro_sale_cerrado_y_con_pocos_triangulos() {
+        let mut w = World::new();
+        // Media esfera de tierra de radio 12 vóxeles.
+        for z in -12..=12 {
+            for y in 0..=12 {
+                for x in -12..=12 {
+                    if x * x + y * y + z * z <= 144 {
+                        w.set(IVec3::new(x + 16, y + 4, z + 16), Material::Tierra);
+                    }
+                }
+            }
+        }
+        let mut cubos = ChunkMesh::default();
+        let mut s = ChunkMesh::default();
+        mallar(&w, IVec3::ZERO, Modo::Mixto, 2, &mut s);
+        let c = crate::mesh::mesh_chunk_con(&w, IVec3::ZERO, Modo::Cubos, 1);
+        cubos.indices = c.indices;
+        assert!(s.triangle_count() > 50, "{}", s.triangle_count());
+        assert!(s.triangle_count() < cubos.indices.len() / 3);
+        // Las normales de arriba apuntan hacia arriba.
+        let top = s
+            .positions
+            .iter()
+            .zip(&s.normals)
+            .max_by(|a, b| a.0[1].total_cmp(&b.0[1]))
+            .unwrap();
+        assert!(top.1[1] > 0.8, "{:?}", top.1);
+    }
+
+    #[test]
+    fn las_construcciones_no_se_suavizan_en_mixto() {
+        let mut w = World::new();
+        w.fill_box(IVec3::new(4, 4, 4), IVec3::new(10, 10, 10), Material::Ladrillo);
+        let mut s = ChunkMesh::default();
+        mallar(&w, IVec3::ZERO, Modo::Mixto, 2, &mut s);
+        assert_eq!(s.triangle_count(), 0);
+        mallar(&w, IVec3::ZERO, Modo::Suave, 2, &mut s);
+        assert!(s.triangle_count() > 0);
+    }
+}

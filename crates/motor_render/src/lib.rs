@@ -1360,7 +1360,7 @@ fn mesh_level(src: &World, n: usize, keys: &[IVec3]) -> Vec<(IVec3, ChunkMesh)> 
     let escala = (1u32 << n) as f32;
     keys.par_iter()
         .map(|k| {
-            let mut m = motor_voxel::mesh::mesh_chunk(src, *k);
+            let mut m = motor_voxel::mesh::mesh_chunk_nivel(src, *k, n);
             if n > 0 {
                 for p in &mut m.positions {
                     for c in p.iter_mut() {

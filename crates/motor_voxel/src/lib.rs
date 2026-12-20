@@ -19,6 +19,7 @@ pub const GRAVEDAD: f32 = 9.81;
 pub mod lod;
 mod material;
 pub mod mesh;
+pub mod suave;
 mod world;
 
 pub use chunk::{CHUNK_SIZE, CHUNK_VOLUME, Chunk};

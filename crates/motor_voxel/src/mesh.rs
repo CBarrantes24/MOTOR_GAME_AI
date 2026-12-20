@@ -1,6 +1,7 @@
 //! Mallado de chunks: solo se generan las caras de vóxeles sólidos que tocan
 //! aire, así el interior de las paredes no cuesta nada en la GPU.
 
+use crate::suave::{self, Modo};
 use crate::{CHUNK_SIZE, Material, VOXEL_SIZE, World};
 use glam::IVec3;
 
@@ -44,7 +45,23 @@ fn face_visible(m: Material, neighbor: Material) -> bool {
 /// rectángulo las caras contiguas del mismo material y orientación, lo que
 /// reduce mucho los triángulos en paredes, techos y terreno.
 pub fn mesh_chunk(world: &World, key: IVec3) -> ChunkMesh {
+    mesh_chunk_nivel(world, key, 0)
+}
+
+/// Como [`mesh_chunk`] para un mundo de nivel de detalle `nivel` (vóxeles
+/// 2^nivel veces más grandes): el paso de la malla suave se ajusta para que
+/// mida lo mismo en metros.
+pub fn mesh_chunk_nivel(world: &World, key: IVec3, nivel: usize) -> ChunkMesh {
+    let (modo, paso) = suave::config();
+    mesh_chunk_con(world, key, modo, (paso >> nivel).max(1))
+}
+
+/// Malla con un modo y paso dados (ver [`suave`]).
+pub fn mesh_chunk_con(world: &World, key: IVec3, modo: Modo, paso: i32) -> ChunkMesh {
     let mut mesh = ChunkMesh::default();
+    if modo != Modo::Cubos {
+        suave::mallar(world, key, modo, paso, &mut mesh);
+    }
     let Some(chunk) = world.chunk(key) else {
         return mesh;
     };
@@ -72,7 +89,7 @@ pub fn mesh_chunk(world: &World, key: IVec3) -> ChunkMesh {
                     local[va] = v;
                     let m = chunk.get(local);
                     let mut visible = 0u8;
-                    if m.is_solid() {
+                    if m.is_solid() && !suave::es_suave(modo, m) {
                         let nb = local + normal;
                         let inside =
                             nb.cmpge(IVec3::ZERO).all() && nb.cmplt(IVec3::splat(CHUNK_SIZE)).all();
@@ -81,7 +98,13 @@ pub fn mesh_chunk(world: &World, key: IVec3) -> ChunkMesh {
                         } else {
                             world.get(base + nb)
                         };
-                        if face_visible(m, neighbor) {
+                        // En modo mixto la superficie suave no coincide justo
+                        // con los vóxeles: se dibujan también las caras que dan
+                        // contra material suave cerca de la superficie, para
+                        // que no quede una rendija entre cubos y terreno.
+                        let junto_a_suave = suave::es_suave(modo, neighbor)
+                            && (1..=paso).any(|k| !world.get(base + nb + IVec3::Y * k).is_solid());
+                        if face_visible(m, neighbor) || junto_a_suave {
                             visible = m as u8;
                         }
                     }
