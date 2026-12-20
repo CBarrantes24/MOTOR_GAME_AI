@@ -1,6 +1,6 @@
 //! Visor del motor: abre una ventana, recorre la escena y destruye en vivo.
 //!
-//! Uso: `motor-visor [escena.json] [--demo] [--sin-vsync]` (sin escena carga el barrio de
+//! Uso: `motor-visor [escena.json] [--demo] [--sin-vsync] [--malla cubos|mixto|suave]` (sin escena carga el barrio de
 //! ejemplo). Con `--demo`, al segundo de abrir ejecuta las acciones de la
 //! escena (o una carga de demolición al centro de la pantalla si no tiene):
 //! sirve para pruebas automáticas.
@@ -738,7 +738,34 @@ impl ApplicationHandler for App {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let demo = args.iter().any(|a| a == "--demo");
-    let ruta = args.iter().find(|a| !a.starts_with("--")).cloned();
+    // Geometría: --malla cubos|mixto|suave [--malla-paso 1|2|4|8].
+    match motor_voxel::suave::desde_argumentos(&args) {
+        Ok(Some((modo, paso))) => {
+            if let Err(e) = motor_voxel::suave::fijar(modo, paso) {
+                eprintln!("{e}");
+            }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    }
+    let (modo, paso) = motor_voxel::suave::config();
+    eprintln!(
+        "[malla] {} (celdas suaves de {:.0} cm)",
+        modo.nombre(),
+        paso as f32 * VOXEL_SIZE * 100.0
+    );
+    // La escena es el primer argumento que no es opción ni valor de una.
+    let ruta = args
+        .iter()
+        .enumerate()
+        .find(|(i, a)| {
+            !a.starts_with("--")
+                && (*i == 0 || !matches!(args[i - 1].as_str(), "--malla" | "--malla-paso"))
+        })
+        .map(|(_, a)| a.clone());
     let base = ruta
         .as_deref()
         .map(|r| motor_juego::base_de(std::path::Path::new(r)))

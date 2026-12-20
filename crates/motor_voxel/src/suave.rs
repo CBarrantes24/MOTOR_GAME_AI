@@ -29,21 +29,90 @@ pub enum Modo {
     Suave,
 }
 
-/// Modo y paso (en vóxeles) elegidos con `MOTOR_MALLA` y `MOTOR_MALLA_PASO`.
+impl Modo {
+    /// Lee un modo escrito por el usuario: `cubos`, `mixto` o `suave`
+    /// (sin importar mayúsculas).
+    pub fn leer(texto: &str) -> Result<Modo, String> {
+        match texto.trim().to_lowercase().as_str() {
+            "cubos" | "cubo" => Ok(Modo::Cubos),
+            "mixto" => Ok(Modo::Mixto),
+            "suave" => Ok(Modo::Suave),
+            otro => Err(format!(
+                "modo de malla desconocido: \"{otro}\" (usa cubos, mixto o suave)"
+            )),
+        }
+    }
+
+    pub fn nombre(self) -> &'static str {
+        match self {
+            Modo::Cubos => "cubos",
+            Modo::Mixto => "mixto",
+            Modo::Suave => "suave",
+        }
+    }
+}
+
+static CONFIG: OnceLock<(Modo, i32)> = OnceLock::new();
+
+fn paso_por_defecto() -> i32 {
+    if VOXEL_SIZE < 0.2 { 4 } else { 2 }
+}
+
+fn leer_paso(texto: &str) -> Result<i32, String> {
+    texto
+        .trim()
+        .parse::<i32>()
+        .ok()
+        .filter(|p| [1, 2, 4, 8].contains(p))
+        .ok_or_else(|| format!("paso de malla inválido: \"{texto}\" (usa 1, 2, 4 u 8)"))
+}
+
+/// Fija el modo y el paso antes de mallar nada (por ejemplo desde
+/// `--malla` del visor). Gana sobre las variables de entorno. Devuelve error
+/// si ya se malló algo con otra configuración.
+pub fn fijar(modo: Modo, paso: Option<i32>) -> Result<(), String> {
+    let c = (modo, paso.unwrap_or_else(paso_por_defecto));
+    CONFIG
+        .set(c)
+        .or_else(|_| if *CONFIG.get().unwrap() == c { Ok(()) } else { Err(()) })
+        .map_err(|_| "la malla ya se configuró".to_string())
+}
+
+/// Modo y paso (en vóxeles) elegidos con [`fijar`] o, si no, con las
+/// variables de entorno `MOTOR_MALLA` y `MOTOR_MALLA_PASO`.
 pub fn config() -> (Modo, i32) {
-    static C: OnceLock<(Modo, i32)> = OnceLock::new();
-    *C.get_or_init(|| {
-        let modo = match std::env::var("MOTOR_MALLA").as_deref() {
-            Ok("mixto") => Modo::Mixto,
-            Ok("suave") => Modo::Suave,
-            _ => Modo::Cubos,
+    *CONFIG.get_or_init(|| {
+        let modo = match std::env::var("MOTOR_MALLA") {
+            Ok(t) => Modo::leer(&t).unwrap_or_else(|e| {
+                eprintln!("{e}; se usa cubos");
+                Modo::Cubos
+            }),
+            Err(_) => Modo::Cubos,
         };
-        let paso = std::env::var("MOTOR_MALLA_PASO")
-            .ok()
-            .and_then(|v| v.parse::<i32>().ok())
-            .filter(|p| [1, 2, 4, 8].contains(p))
-            .unwrap_or(if VOXEL_SIZE < 0.2 { 4 } else { 2 });
+        let paso = match std::env::var("MOTOR_MALLA_PASO") {
+            Ok(t) => leer_paso(&t).unwrap_or_else(|e| {
+                eprintln!("{e}; se usa {}", paso_por_defecto());
+                paso_por_defecto()
+            }),
+            Err(_) => paso_por_defecto(),
+        };
         (modo, paso)
+    })
+}
+
+/// Lee `--malla <modo>` y `--malla-paso <n>` de una lista de argumentos.
+pub fn desde_argumentos(args: &[String]) -> Result<Option<(Modo, Option<i32>)>, String> {
+    let valor = |nombre: &str| {
+        args.iter()
+            .position(|a| a == nombre)
+            .map(|i| args.get(i + 1).cloned().ok_or(format!("falta el valor de {nombre}")))
+            .transpose()
+    };
+    let modo = valor("--malla")?.map(|t| Modo::leer(&t)).transpose()?;
+    let paso = valor("--malla-paso")?.map(|t| leer_paso(&t)).transpose()?;
+    Ok(match (modo, paso) {
+        (None, None) => None,
+        (m, p) => Some((m.unwrap_or(Modo::Cubos), p)),
     })
 }
 
