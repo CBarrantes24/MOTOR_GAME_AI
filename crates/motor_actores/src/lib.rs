@@ -27,8 +27,58 @@ use motor_voxel::{Explosion, ExplosionResult, VOXEL_SIZE, World};
 use rustc_hash::FxHashMap;
 use serde::{Serialize, Serializer};
 
+/// Cada cuántos ticks se actualiza un personaje según su distancia al
+/// jugador: cerca, siempre (30 por segundo); a media distancia, 15 por
+/// segundo; lejos, 5. Los cadáveres quietos, 3 por segundo. Sin jugador
+/// (simulaciones sin ventana) todos van completos.
+fn cada_cuantos(jugador: Option<Vec3>, pos: Vec3, vivo: bool) -> u32 {
+    let base = match jugador {
+        None => 1,
+        Some(j) => {
+            let d2 = j.distance_squared(pos);
+            if d2 < v(60.0) * v(60.0) {
+                1
+            } else if d2 < v(150.0) * v(150.0) {
+                2
+            } else {
+                6
+            }
+        }
+    };
+    if vivo { base } else { base.max(10) }
+}
+
+/// Movimiento de bajo costo para personajes lejanos: avanza en el plano y se
+/// apoya en el piso de la columna de destino. No sube más de un escalón ni
+/// baja más de 4 m; si no puede, se queda.
+fn mover_barato(c: &mut Personaje, mundo: &World, dir: Vec2, correr: bool, dt: f32) {
+    let vel = if correr { c.vel_correr } else { c.vel_caminar };
+    let d = dir.normalize_or_zero() * vel;
+    c.velocidad = Vec3::new(d.x, 0.0, d.y);
+    if d == Vec2::ZERO {
+        return;
+    }
+    let nueva = c.posicion + Vec3::new(d.x, 0.0, d.y) * dt;
+    let suelo = piso(mundo, nueva.x, nueva.z, c.posicion.y + c.escalon);
+    let cambio = suelo - c.posicion.y;
+    let antes = c.posicion;
+    if cambio <= c.escalon + 0.01 && cambio >= -v(4.0) {
+        c.posicion = Vec3::new(nueva.x, suelo, nueva.z);
+        if c.atascado(mundo) {
+            // El cuerpo no cabe (muro al lado, techo bajo): no avanzar.
+            c.posicion = antes;
+            c.velocidad = Vec3::ZERO;
+        }
+    } else {
+        c.velocidad = Vec3::ZERO;
+    }
+}
+
 /// Rutas A* como máximo por tick de IA (30 por segundo): reparte el costo.
 const RUTAS_POR_TICK: usize = 4;
+/// Tiempo de CPU máximo para rutas en un tick: lo que no entra espera al
+/// siguiente (evita tirones cuando muchos piden ruta a la vez).
+const PRESUPUESTO_RUTAS: std::time::Duration = std::time::Duration::from_micros(1500);
 
 /// Metros a vóxeles.
 #[inline]
@@ -356,6 +406,8 @@ pub struct Actor {
     ruta: Vec<Vec3>,
     ruta_meta: Option<Vec3>,
     ruta_espera: f32,
+    /// Tiempo acumulado desde su último tick (nivel de detalle).
+    dt_pendiente: f32,
     /// Estado de la animación (esqueleto, mezcla de clips).
     pub anim: Animador,
 }
@@ -535,6 +587,8 @@ pub struct Actores {
     eventos: Vec<EventoActor>,
     ruidos: Vec<Ruido>,
     acumulado: f32,
+    /// Ticks de IA transcurridos (para repartir el nivel de detalle).
+    ticks: u32,
     pub tiempo: f32,
     pub contadores: Contadores,
     /// Bordes del mapa (vóxeles, en XZ): nadie sale de ahí.
@@ -672,6 +726,7 @@ impl Actores {
             eventos: Vec::new(),
             ruidos: Vec::new(),
             acumulado: 0.0,
+            ticks: 0,
             tiempo: 0.0,
             contadores: Contadores::default(),
             limites: None,
@@ -800,6 +855,7 @@ impl Actores {
             ruta: Vec::new(),
             ruta_meta: None,
             ruta_espera: 0.0,
+            dt_pendiente: 0.0,
             anim: Animador::default(),
         };
         a.aplicar_perfil(tipo);
@@ -1159,10 +1215,14 @@ impl Actores {
             .as_ref()
             .filter(|j| j.vivo())
             .map(|j| (j.posicion, j.centro()));
+        // Desde dónde se mira el mundo (el jugador, aunque esté muerto o en
+        // cámara libre): decide el nivel de detalle.
+        let observador = self.jugador.as_ref().map(|j| j.posicion);
 
         let mut ataques: Vec<(usize, Ataque)> = Vec::new();
         // Rutas A* que se pueden calcular en este tick (el resto espera).
         let mut rutas_libres = RUTAS_POR_TICK;
+        let mut tiempo_rutas = std::time::Duration::ZERO;
         let mut danos: Vec<(Blanco, f32, Option<Blanco>)> = Vec::new();
         let mut reanimar: Vec<usize> = Vec::new();
         let mut rng = self.rng;
@@ -1173,6 +1233,7 @@ impl Actores {
             facciones,
             indice,
             ruidos,
+            ticks,
             ..
         } = self;
 
@@ -1187,7 +1248,18 @@ impl Actores {
             }
         };
 
+        let n_tick = *ticks;
+        *ticks = ticks.wrapping_add(1);
         for (i, a) in lista.iter_mut().enumerate() {
+            // Nivel de detalle de la IA: lejos del jugador se piensa y se
+            // mueve menos seguido (con pasos más largos), repartido entre
+            // ticks para que no coincidan todos.
+            a.dt_pendiente += dt;
+            let cada = cada_cuantos(observador, a.cuerpo.posicion, a.vivo());
+            if (n_tick.wrapping_add(a.id)) % cada != 0 {
+                continue;
+            }
+            let dt = std::mem::take(&mut a.dt_pendiente);
             if !a.vivo() {
                 a.muerto_hace += dt;
                 if a.mordido && a.muerto_hace > REANIMAR {
@@ -1204,12 +1276,11 @@ impl Actores {
             a.espera -= dt;
             let pos = a.cuerpo.posicion;
             let ojos = a.cuerpo.ojos();
-
             // --- Percepción (unas 4 veces por segundo, escalonada).
             if a.percibir <= 0.0 {
                 // Lejos del jugador (más de 150 m) mira menos seguido: nadie lo ve.
                 let lejos =
-                    jugador.is_some_and(|(p, _)| p.distance_squared(pos) > v(150.0) * v(150.0));
+                    observador.is_some_and(|p| p.distance_squared(pos) > v(150.0) * v(150.0));
                 a.percibir = if lejos { 1.0 } else { 0.2 } + azar(&mut rng) * 0.15;
                 let es_hostil = |faccion: u16, b: Blanco| {
                     a.agresor == Some(b)
@@ -1287,7 +1358,6 @@ impl Actores {
                     }
                 }
             }
-
             // El objetivo pudo morir entre percepciones.
             let objetivo = a.objetivo.and_then(|b| pos_de(b).map(|p| (b, p)));
             if a.objetivo.is_some() && objetivo.is_none() {
@@ -1424,11 +1494,18 @@ impl Actores {
                     if (movida || a.ruta.is_empty())
                         && a.ruta_espera <= 0.0
                         && rutas_libres > 0
+                        && tiempo_rutas < PRESUPUESTO_RUTAS
                         && a.cuerpo.en_suelo
                     {
                         rutas_libres -= 1;
-                        a.ruta = navegacion::ruta(mundo, pos, dst, navegacion::Limites::default())
-                            .unwrap_or_default();
+                        let t0 = std::time::Instant::now();
+                        // Lejos del jugador, búsquedas más cortas.
+                        let lim = navegacion::Limites {
+                            nodos: if cada > 1 { 1200 } else { 4000 },
+                            ..Default::default()
+                        };
+                        a.ruta = navegacion::ruta(mundo, pos, dst, lim).unwrap_or_default();
+                        tiempo_rutas += t0.elapsed();
                         a.ruta_meta = Some(dst);
                         // Sin ruta: ir derecho y volver a intentar en un rato.
                         a.ruta_espera = if a.ruta.is_empty() { 4.0 } else { 0.8 };
@@ -1514,7 +1591,6 @@ impl Actores {
                     a.paseo = None;
                 }
             }
-
             // Hacia dónde mira.
             let meta = mirar
                 .map(|m| plano(m - pos))
@@ -1544,6 +1620,10 @@ impl Actores {
                     .is_solid();
             if dormido {
                 a.cuerpo.velocidad = Vec3::ZERO;
+            } else if cada >= 6 && a.cuerpo.en_suelo && !saltar {
+                // Lejos de todo: caminar sin choques finos, solo siguiendo
+                // el piso (un muro más alto que un escalón lo frena).
+                mover_barato(&mut a.cuerpo, mundo, dir, correr, dt);
             } else {
                 a.cuerpo.paso(
                     mundo,
@@ -1644,6 +1724,15 @@ impl Actores {
                             ojos + dir * t
                         }
                         None => match muro {
+                            // Lejos del jugador (más de 100 m) la bala no deja
+                            // marca: nadie la vería y remallar cuesta.
+                            Some((_, t))
+                                if self.jugador.as_ref().is_some_and(|j| {
+                                    j.posicion.distance_squared(ojos) > v(100.0) * v(100.0)
+                                }) =>
+                            {
+                                ojos + dir * t
+                            }
                             Some((p, t)) => {
                                 // La bala rompe lo que toca (vidrio, madera, revoque…).
                                 // Sin pasar por el modelo estructural: un agujero de

@@ -61,6 +61,8 @@ struct Estado {
     mallas_escombros: HashMap<u64, GpuMesh>,
     actores: Actores,
     mallas_actores: HashMap<u32, (GpuMesh, TipoActor, u16)>,
+    /// Cuadros dibujados (para repartir el posado de los personajes lejanos).
+    cuadro_actores: u32,
     /// Trazos de bala (malla y segundos que le quedan).
     trazos: Vec<(GpuMesh, f32)>,
     inicio: Vec3,
@@ -194,6 +196,7 @@ impl App {
             inicio: pos_inicio,
             actores,
             mallas_actores: HashMap::new(),
+            cuadro_actores: 0,
             trazos: Vec::new(),
             reaparecer: None,
             perfil: std::env::args()
@@ -462,6 +465,7 @@ impl Estado {
     /// Crea, anima, mueve o quita las mallas de los personajes. Los que están
     /// cerca de la cámara cambian de pose cada cuadro.
     fn sincronizar_actores(&mut self) {
+        self.cuadro_actores = self.cuadro_actores.wrapping_add(1);
         let mut vistos = HashSet::new();
         let cam = self.camara.position;
         for a in self.actores.lista() {
@@ -479,8 +483,19 @@ impl Estado {
                     self.mallas_actores.insert(a.id, (g, a.tipo, a.faccion));
                 }
             } else if let Some((g, _, _)) = self.mallas_actores.get(&a.id) {
-                let pos = a.cuerpo.posicion * VOXEL_SIZE;
-                if pos.distance_squared(cam) < 120.0 * 120.0 {
+                // Posar la malla cuesta CPU: cerca, cada cuadro; a media
+                // distancia, uno de cada tres (repartidos); lejos, nunca (a
+                // esa distancia no se nota). Un cadáver quieto, tampoco.
+                let d2 = (a.cuerpo.posicion * VOXEL_SIZE).distance_squared(cam);
+                let quieto = !a.vivo() && a.muerto_hace > 3.0;
+                let toca = if d2 < 35.0 * 35.0 {
+                    true
+                } else if d2 < 120.0 * 120.0 {
+                    (self.cuadro_actores.wrapping_add(a.id)) % 3 == 0
+                } else {
+                    false
+                };
+                if toca && !quieto {
                     self.renderer.update_vertices(g, &a.malla(ropa));
                 }
                 self.renderer.set_transform(g, a.transformacion());

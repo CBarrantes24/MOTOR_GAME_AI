@@ -1,4 +1,4 @@
-use glam::{Vec2, Vec3};
+use glam::{IVec3, Vec2, Vec3};
 use motor_voxel::{VOXEL_SIZE, World};
 
 /// Lo que el jugador (o la IA de un NPC) quiere hacer en este paso.
@@ -32,8 +32,9 @@ pub struct Personaje {
 }
 
 const EPS: f32 = 1e-3;
-/// Paso máximo por subpaso, para no atravesar paredes a alta velocidad.
-const SUBPASO: f32 = 0.4;
+/// Paso máximo por subpaso (vóxeles): menos de uno, para no atravesar una
+/// pared de un vóxel de grosor a alta velocidad.
+const SUBPASO: f32 = 0.9;
 
 impl Personaje {
     pub fn new(posicion: Vec3) -> Self {
@@ -67,6 +68,38 @@ impl Personaje {
                 self.medio_ancho - EPS,
             );
         world.any_solid(min.floor().as_ivec3(), max.floor().as_ivec3())
+    }
+
+    /// Caja de vóxeles que ocupa el cuerpo en `pos`.
+    fn caja(&self, pos: Vec3) -> (IVec3, IVec3) {
+        let min = pos - Vec3::new(self.medio_ancho - EPS, -EPS, self.medio_ancho - EPS);
+        let max = pos
+            + Vec3::new(
+                self.medio_ancho - EPS,
+                self.alto - EPS,
+                self.medio_ancho - EPS,
+            );
+        (min.floor().as_ivec3(), max.floor().as_ivec3())
+    }
+
+    /// Como [`Self::choca`] para un movimiento en un solo eje desde una
+    /// posición libre: solo revisa la franja de vóxeles nuevos que entra la
+    /// caja (mucho menos que la caja entera).
+    fn choca_eje(&self, world: &World, desde: Vec3, hasta: Vec3, eje: usize) -> bool {
+        let (a0, a1) = self.caja(desde);
+        let (mut b0, mut b1) = self.caja(hasta);
+        if hasta[eje] > desde[eje] {
+            if b1[eje] <= a1[eje] {
+                return false;
+            }
+            b0[eje] = a1[eje] + 1;
+        } else {
+            if b0[eje] >= a0[eje] {
+                return false;
+            }
+            b1[eje] = a0[eje] - 1;
+        }
+        world.any_solid(b0, b1)
     }
 
     /// ¿Está metido dentro de algo sólido? (por ejemplo, tras una explosión
@@ -113,7 +146,7 @@ impl Personaje {
             self.mover_horizontal(world, Vec3::new(d.x, 0.0, 0.0));
             self.mover_horizontal(world, Vec3::new(0.0, 0.0, d.z));
             let p = self.posicion + Vec3::new(0.0, d.y, 0.0);
-            if self.choca(world, p) {
+            if self.choca_eje(world, self.posicion, p, 1) {
                 if d.y < 0.0 {
                     // Aterrizar justo encima del vóxel.
                     let suelo = (p.y + EPS).floor() + 1.0;
@@ -147,7 +180,8 @@ impl Personaje {
             return;
         }
         let p = self.posicion + d;
-        if !self.choca(world, p) {
+        let eje = if d.x != 0.0 { 0 } else { 2 };
+        if !self.choca_eje(world, self.posicion, p, eje) {
             self.posicion = p;
             return;
         }
