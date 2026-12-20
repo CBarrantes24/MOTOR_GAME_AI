@@ -1,0 +1,11 @@
+{
+  "nombre": "Asedio a la estación: la policía resiste oleadas de zombies",
+  "suelo": { "ancho": 80, "fondo": 80 },
+  "elementos": [
+    { "tipo": "edificio", "origen": [32, 0.5, 32], "ancho": 14, "fondo": 10, "pisos": 2, "material_muros": "concreto" }
+  ],
+  "actores": [
+    { "tipo": "policia", "en": [39, 30], "cantidad": 6, "radio": 2 }
+  ],
+  "script": "asedio.ts"
+}

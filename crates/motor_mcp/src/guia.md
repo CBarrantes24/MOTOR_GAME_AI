@@ -48,6 +48,14 @@ facción neutral, esa facción se vuelve hostil con él.
 `simular` informa cuántos quedan vivos por facción, disparos, mordidas y las
 muertes; `captura` los dibuja.
 
+Los personajes buscan ruta (A*) cuando persiguen, investigan, patrullan o van
+a un punto: rodean muros, entran por las puertas y suben escaleras. Los
+`edificio` de la escena y los de `mapa_real` ya traen escalera entre pisos;
+si construyes un edificio a mano con `caja`, deja un hueco de puerta de al
+menos 1 m de ancho y 2,1 m de alto, y una rampa o escalones de hasta 0,5 m
+para que puedan subir. Aguanta multitudes de más de 1000 personajes: los
+lejanos al jugador piensan menos veces por segundo.
+
 ## 2. El guion (TypeScript)
 
 Un solo archivo `.ts`, sin `import`. El motor llama a estas funciones si existen:
@@ -94,7 +102,14 @@ informa como error, sin colgar el juego.
 | metal | 7850 | 120 | 10 m |
 | vidrio | 2500 | frágil | 0,5 m |
 | tierra, asfalto, vegetacion | — | suelo | — |
+| escombro | 1600 | no sostiene | — |
 | roca_base | indestructible | | |
+
+`explotar` solo rompe materiales con dureza menor o igual que `potencia`:
+vidrio y vegetación 1, madera 2, tierra 3, ladrillo 4, asfalto 5, concreto 6,
+metal 9. Devuelve cuántos vóxeles rompió; si devuelve 0, sube la potencia o
+acerca el centro. Lo que cae y se asienta se vuelve `escombro`: forma montones
+y no sirve de apoyo, así que un edificio sin planta baja se viene abajo.
 
 Consejos: los muros de 25 cm de grosor y losas de 25 cm se ven bien; un piso
 mide unos 3 m. Construir con `caja` dentro de `alIniciar` es lo más simple.
